@@ -121,13 +121,13 @@ SMOOTH_SPOKEN_MAP = {
     "Lâcher prise": "lahshay preez",
     "Tu me manques": "too muh mahnk",
     "Épanouissement": "aypahnweesmahn",
-    "Douceur de vivre": "doosur duh veevruh",
+    "Douceur de vivre": "doosuh duh veevruh",
     "Chagrin": "shahgran",
     "Ennui": "ahnwee",
     "Apaisement": "ahpaizmahn",
     "Tendresse": "tahndress",
     "Souvenir": "soovuhneer",
-    "Âme sœur": "ahm sur",
+    "Âme sœur": "ahm suh",
     "Éphémère": "ayfehmair",
     "Au revoir": "oh ruhvwar",
 
@@ -224,7 +224,7 @@ SMOOTH_SPOKEN_MAP = {
     "संजोना": "sunjohnah",
     "मरहम": "murhum",
     "निभाना": "nibhaanah",
-    "कशिश": "kushish",
+    "कशिश": "kahshish",
     "तन्हाई": "tunhaaee",
     "उम्मीद": "oomeed"
 }
@@ -346,7 +346,7 @@ DISPLAY_PRONUNCIATION_MAP = {
 
 
 def ensure_assets():
-    """Downloads Poetic Serif Font and builds Merged Hindi+Latin Serif Font."""
+    """Downloads Poetic Serif Font (leaves system NotoSerifDevanagari unmodified so Hindi matras shape cleanly)."""
     font_path = "PoetrySerif.ttf"
 
     if not os.path.exists(font_path) or os.path.getsize(font_path) < 40_000:
@@ -366,22 +366,12 @@ def ensure_assets():
             except Exception as e:
                 print(f"Font attempt skipped: {e}")
 
-    if not os.path.exists("MergedHindiSerif.ttf"):
-        try:
-            from fontTools.merge import Merger
-            latin_base = "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"
-            dev_base = "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf"
-            if os.path.exists(latin_base) and os.path.exists(dev_base):
-                merger = Merger()
-                merged = merger.merge([latin_base, dev_base])
-                merged.save("MergedHindiSerif.ttf")
-                print("Created MergedHindiSerif.ttf (Latin + Devanagari) successfully.")
-        except Exception as e:
-            print(f"Merged Hindi font build skipped: {e}")
-
 
 def get_font_for_text(line_text):
-    """Selects the right serif font per line for Latin, Japanese Kanji/Kana, or Hindi Devanagari."""
+    """
+    Selects unmodified native serif fonts per line so OpenType GSUB/GPOS shaping tables
+    stay intact for Japanese Kanji/Kana and Hindi Devanagari (prevents matra reversal).
+    """
     if re.search(r'[\u3040-\u30ff\u4e00-\u9fff]', line_text):
         cjk_candidates = [
             "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
@@ -393,11 +383,13 @@ def get_font_for_text(line_text):
                 return p
 
     if re.search(r'[\u0900-\u097f]', line_text):
-        if os.path.exists("MergedHindiSerif.ttf"):
-            return "MergedHindiSerif.ttf"
-        dev_path = "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf"
-        if os.path.exists(dev_path):
-            return dev_path
+        dev_candidates = [
+            "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"
+        ]
+        for p in dev_candidates:
+            if os.path.exists(p):
+                return p
 
     latin_candidates = [
         "PoetrySerif.ttf",
@@ -410,6 +402,29 @@ def get_font_for_text(line_text):
         if os.path.exists(p) and os.path.getsize(p) > 20_000:
             return p
     return "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+
+
+def wrap_stanza_lines(raw_line, width=30):
+    """
+    Isolates Devanagari words onto their own line when mixed with English (e.g.
+    "In Hindi, there's a word… कशिश." -> ["In Hindi, there's a word…", "कशिश."])
+    so each line uses its pure unmodified font with full HarfBuzz shaping.
+    """
+    has_dev = bool(re.search(r'[\u0900-\u097f]', raw_line))
+    has_lat = bool(re.search(r'[A-Za-z]', raw_line))
+    if has_dev and has_lat:
+        parts = re.split(r'([\u0900-\u097f]+(?:[\s\u0900-\u097f]*[\u0900-\u097f])?[.,!?]*)', raw_line)
+        out_lines = []
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            if re.search(r'[\u0900-\u097f]', p):
+                out_lines.append(p)
+            else:
+                out_lines.extend(textwrap.wrap(p, width=width))
+        return out_lines
+    return textwrap.wrap(raw_line, width=width)
 
 
 def strip_audio_tags(text):
@@ -427,6 +442,36 @@ def split_stanzas(body_text):
     if len(raw_lines) == 1 and ". " in cleaned:
         return [s.strip() for s in re.split(r'(?<=[.!?])\s+', cleaned) if s.strip()]
     return [s.strip() for s in re.split(r'\n\s*\n', cleaned) if s.strip()]
+
+
+def group_stanzas_for_tts(spoken_phrases, max_pair_chars=80):
+    """
+    Smart Short-Sentence Merger:
+      - Merges consecutive short middle sentences (e.g. 'Some people find them early.' +
+        'Some are still on the way.') into one Chatterbox call so they flow in one natural breath.
+      - Keeps Stanza 0 (opening hook) and the final stanza (closing CTA) standalone.
+    Returns list of (combined_text, [original_stanza_indices]).
+    """
+    n = len(spoken_phrases)
+    if n <= 3:
+        return [(p, [i]) for i, p in enumerate(spoken_phrases)]
+
+    groups = [(spoken_phrases[0], [0])]
+    i = 1
+    while i < n - 1:
+        cur = spoken_phrases[i]
+        if i + 1 < n - 1:
+            nxt = spoken_phrases[i + 1]
+            combined = f"{cur} {nxt}"
+            if len(cur) <= 48 and len(nxt) <= 48 and len(combined) <= max_pair_chars:
+                groups.append((combined, [i, i + 1]))
+                i += 2
+                continue
+        groups.append((cur, [i]))
+        i += 1
+
+    groups.append((spoken_phrases[-1], [n - 1]))
+    return groups
 
 
 def build_editorial_subtitle(title_str, overlay_str, caption_str):
@@ -460,8 +505,8 @@ def prepare_poetic_lines(title_text, body_text, caption_text, sentence_start_tim
     """
     Layout:
       1) Yellow Title (#FFD700, fontsize=58) locked at 100% opacity on Frame 0 (t=0.00s) for IG/FB Grid Cover
-      2) Editorial Sub-Header '[ Language • Pronunciation ]' (#E6C687, fontsize=32) locked at 100% opacity on Frame 0 (t=0.00s)
-      3) Overlay_Text stanzas (#f5f5f3, fontsize=45) fade in line-by-line synced to each spoken Chatterbox Nano sentence
+      2) Editorial Sub-Header '[ Language • Pronunciation ]' (#E6C687, fontsize=32) locked at 100% opacity on Frame 0
+      3) Overlay_Text stanzas (#f5f5f3, fontsize=45) fade in line-by-line synced to each spoken sentence
     """
     items = []
     current_y = 0
@@ -524,7 +569,7 @@ def prepare_poetic_lines(title_text, body_text, caption_text, sentence_start_tim
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
-            wrapped = textwrap.wrap(raw_line, width=30)
+            wrapped = wrap_stanza_lines(raw_line, width=30)
             for w_line in wrapped:
                 fname = f"quote_line_{file_idx}.txt"
                 with open(fname, "w", encoding="utf-8", newline="\n") as f:
@@ -640,11 +685,11 @@ def prepare_reference_voice_clip():
 def generate_chatterbox_voiceover(title_word, text, caption_text):
     """
     Deep-Baritone Tuned Chatterbox Nano voiceover + exact stanza timestamps:
-      - Applies SMOOTH_SPOKEN_MAP per stanza so foreign titles pronounce cleanly
+      - Applies smoothed SMOOTH_SPOKEN_MAP phonetics per stanza
+      - Uses smart short-sentence merging so paired short lines flow in one natural breath
       - Tightened baritone sampling (temperature=0.60, top_p=0.88, repetition_penalty=1.15)
-      - 0.78s-1.05s natural breathing pauses so the piano pad blooms between stanzas
       - Deep Baritone Broadcast EQ (55Hz HPF, +2.2dB @ 115Hz, -2.0dB @ 280Hz, +1.2dB @ 3.2kHz, -14 LUFS)
-      - Returns exact start timestamps for voice-synced stanza reveal
+      - Returns exact start timestamps for every individual visual stanza
     """
     raw_stanzas = split_stanzas(text)
     phrases = [
@@ -654,11 +699,12 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
     if not phrases:
         phrases = ["Peace comes from within."]
 
+    tts_groups = group_stanzas_for_tts(phrases, max_pair_chars=80)
     ref_clip = prepare_reference_voice_clip()
-    sentence_start_times = []
+    stanza_time_map = {}
     raw_gen = False
 
-    # 1. Primary: Chatterbox Nano (110M CPU, tuned per-sentence baritone sampling)
+    # 1. Primary: Chatterbox Nano (110M CPU, tuned per-group baritone sampling)
     try:
         from chatterbox.tts_turbo import ChatterboxTurboTTS
 
@@ -672,12 +718,11 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
         sr = int(getattr(tts_model, "sr", 24000))
         audio_segments = []
         cumulative_samples = 0
-        total_phrases = len(phrases)
+        total_groups = len(tts_groups)
 
-        for i, phrase in enumerate(phrases):
-            sent_start_sec = round(VO_START_DELAY + (cumulative_samples / float(sr)), 2)
-            sentence_start_times.append(sent_start_sec)
-            print(f"Synthesizing sentence {i+1}/{total_phrases} (starts at {sent_start_sec:.2f}s): {phrase}")
+        for g_idx, (group_text, orig_indices) in enumerate(tts_groups):
+            group_start_sec = VO_START_DELAY + (cumulative_samples / float(sr))
+            print(f"Synthesizing group {g_idx+1}/{total_groups} (stanzas {orig_indices}, starts at {group_start_sec:.2f}s): {group_text}")
 
             gen_kwargs = {
                 "temperature": 0.60,
@@ -688,12 +733,12 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
                 gen_kwargs["audio_prompt_path"] = ref_clip
 
             try:
-                wav_tensor = tts_model.generate(phrase, **gen_kwargs)
+                wav_tensor = tts_model.generate(group_text, **gen_kwargs)
             except TypeError:
                 if ref_clip and os.path.exists(ref_clip):
-                    wav_tensor = tts_model.generate(phrase, audio_prompt_path=ref_clip)
+                    wav_tensor = tts_model.generate(group_text, audio_prompt_path=ref_clip)
                 else:
-                    wav_tensor = tts_model.generate(phrase)
+                    wav_tensor = tts_model.generate(group_text)
 
             wav_np = wav_tensor.squeeze().detach().cpu().numpy().astype(np.float32)
 
@@ -706,11 +751,24 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
                 wav_np = wav_np[s0:s1]
 
             faded = apply_edge_fade(wav_np, sr=sr, fade_ms=20)
+            clip_dur_sec = len(faded) / float(sr)
+
+            # Assign exact start time for single stanzas, or character-proportional timing for merged pairs
+            if len(orig_indices) == 1:
+                stanza_time_map[orig_indices[0]] = round(group_start_sec, 2)
+            else:
+                lens = [max(len(phrases[k]), 1) for k in orig_indices]
+                total_len = sum(lens)
+                elapsed_chars = 0.0
+                for k, l_val in zip(orig_indices, lens):
+                    stanza_time_map[k] = round(group_start_sec + (elapsed_chars / total_len) * clip_dur_sec, 2)
+                    elapsed_chars += l_val
+
             audio_segments.append(faded)
             cumulative_samples += len(faded)
 
-            if i < total_phrases - 1:
-                next_is_final = (i + 1 == total_phrases - 1)
+            if g_idx < total_groups - 1:
+                next_is_final = (g_idx + 1 == total_groups - 1)
                 pause_sec = 1.05 if next_is_final else 0.78
                 pause_samples = np.zeros(int(sr * pause_sec), dtype=np.float32)
                 audio_segments.append(pause_samples)
@@ -727,7 +785,7 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
 
     # 2. Fallback: Edge-TTS Neural
     if not raw_gen:
-        sentence_start_times = []
+        stanza_time_map = {}
         try:
             import edge_tts
             is_female = ("female" in DEFAULT_VOICE_GENDER)
@@ -775,10 +833,13 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
             "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=10.0", "voice.mp3"
         ], check=True)
 
-    if not sentence_start_times:
+    if len(stanza_time_map) == len(phrases):
+        sentence_start_times = [stanza_time_map[i] for i in range(len(phrases))]
+    else:
         vo_dur = get_duration("voice.mp3")
         total_chars = max(sum(len(p) for p in phrases), 1)
         elapsed = 0.0
+        sentence_start_times = []
         for p in phrases:
             sentence_start_times.append(round(VO_START_DELAY + elapsed, 2))
             elapsed += (len(p) / total_chars) * vo_dur
@@ -1006,6 +1067,7 @@ def render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
         drawtext_filters.append(
             f"drawtext=fontfile={item['fontfile']}:"
             f"textfile={item['fname']}:"
+            f"text_shaping=1:"
             f"fontcolor={item['fontcolor']}:"
             f"fontsize={item['fontsize']}:"
             f"x=76:"
@@ -1018,6 +1080,7 @@ def render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
     drawtext_filters_str = ",".join(drawtext_filters)
     adelay_ms = int(VO_START_DELAY * 1000)
 
+    # Upgraded dim scrim to black@0.52 so bright fairy-light/window clips keep crisp text contrast
     v_filter = (
         f"[0:v]setpts={pts_multiplier:.4f}*PTS,"
         f"scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1026,17 +1089,13 @@ def render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
         f"colorbalance=rs=-0.02:bs=0.03:rh=0.03:gh=0.01:bh=-0.02,"
         f"noise=alls=4:allf=t+u,"
         f"vignette=PI/4,"
-        f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.46:t=fill,"
+        f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.52:t=fill,"
         f"drawbox=x=50:y={bar_y}:w=3:h={bar_h}:color=#FFD700@0.65:t=fill:enable='between(t,0.00,{text_fade_end:.2f})',"
         f"{drawtext_filters_str},"
         f"fade=t=out:st={video_fade_start:.2f}:d={VIDEO_FADE_DURATION}[v]"
     )
 
-    # Deep-Baritone Studio Sidechain Vocal-Pocket Mix:
-    # 1. Centered mono-mastered baritone voice split into main path + sidechain detector
-    # 2. Felt-piano uses highpass=90Hz (clears space for sub-120Hz baritone chest tone),
-    #    a -4.5dB midrange vocal pocket (1200Hz), stereo width, and automatic sidechain ducking
-    # 3. ASMR rain layer sits at ASMR_VOLUME (0.05 default; set 0.00 at top for pure piano) with 0.08Hz 3D drift
+    # Deep-Baritone Studio Sidechain Vocal-Pocket Mix
     a_filter = (
         f"[3:a]aformat=sample_rates=44100:channel_layouts=stereo,"
         f"adelay={adelay_ms}|{adelay_ms},apad=whole_dur={total_duration:.2f},"
