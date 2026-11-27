@@ -65,11 +65,10 @@ if raw_webhook.startswith("MAKE_WEBHOOK_URL="):
     raw_webhook = raw_webhook.split("MAKE_WEBHOOK_URL=", 1)[1].strip().strip('"').strip("'")
 MAKE_WEBHOOK_URL = raw_webhook if raw_webhook.startswith("http") else PRIMARY_MAKE_WEBHOOK
 
-# Auto-reference voice gender used ONLY if no voice_ref.wav / voice_ref.mp3 is uploaded in repo root
-# Options: "male" (en-GB-RyanNeural seed) or "female" (en-US-AvaMultilingualNeural seed)
+# Auto-reference voice gender used ONLY if no voice_ref.mp3 / voice_ref.wav is uploaded in repo root
 DEFAULT_VOICE_GENDER = str(payload.get("voice_preset", "male")).strip().lower()
 
-# Studio Timing & Mix Controls
+# Studio Timing & Baritone Mix Controls
 VO_START_DELAY = 0.30         # Instant emotional entry (300ms)
 EXTRA_TAIL_SECONDS = 2.8      # Clean ambient chord tail after voiceover finishes
 AUDIO_FADE_DURATION = 1.50    # Smooth 1.50s audio fade-out so piano & rain end softly
@@ -594,9 +593,9 @@ def prepare_spoken_script(title_str, overlay_str, caption_str):
 
 def prepare_reference_voice_clip():
     """
-    Detects your uploaded 10-14s voice_ref.wav / voice_ref.mp3 in the repo root and converts
-    it to 24kHz mono WAV for Chatterbox Nano zero-shot voice cloning.
-    If no reference clip is uploaded yet, auto-generates a clean 10s studio voice seed.
+    Detects your uploaded voice_ref.mp3 / voice_ref.wav in the repo root and prepares a clean
+    12-second 24kHz mono WAV with a 55Hz highpass so deep baritone chest resonance stays intact.
+    Falls back to a temporary Edge-TTS seed only if no custom reference clip is found.
     """
     candidates = [
         "voice_ref.wav", "voice_ref.mp3", "voice_ref.m4a",
@@ -608,8 +607,8 @@ def prepare_reference_voice_clip():
         print(f"Cloning custom reference voice clip: {found}")
         subprocess.run([
             "ffmpeg", "-y", "-i", found,
-            "-t", "14", "-ar", "24000", "-ac", "1",
-            "-af", "highpass=f=70,silenceremove=start_periods=1:start_threshold=-45dB",
+            "-t", "12", "-ar", "24000", "-ac", "1",
+            "-af", "highpass=f=55,silenceremove=start_periods=1:start_threshold=-48dB",
             "voice_ref_24k.wav"
         ], check=True)
         return "voice_ref_24k.wav"
@@ -622,7 +621,7 @@ def prepare_reference_voice_clip():
             "Sometimes the quietest moments in life carry the deepest meaning. "
             "Take a slow breath, let the noise fade away, and listen closely to what your heart has been trying to tell you."
         )
-        print(f"No voice_ref.wav found in repo root. Creating auto-reference seed with {seed_voice}...")
+        print(f"No voice_ref.mp3/wav found in repo root. Creating auto-reference seed with {seed_voice}...")
         communicate = edge_tts.Communicate(seed_text, voice=seed_voice, rate="-10%", pitch="-2Hz")
         asyncio.run(communicate.save("seed_ref.mp3"))
         subprocess.run([
@@ -640,11 +639,11 @@ def prepare_reference_voice_clip():
 
 def generate_chatterbox_voiceover(title_word, text, caption_text):
     """
-    Studio-grade Chatterbox Nano voiceover + exact stanza timestamps:
+    Deep-Baritone Tuned Chatterbox Nano voiceover + exact stanza timestamps:
       - Applies SMOOTH_SPOKEN_MAP per stanza so foreign titles pronounce cleanly
-      - Tuned sampling (temperature=0.65, top_p=0.90, repetition_penalty=1.15)
+      - Tightened baritone sampling (temperature=0.60, top_p=0.88, repetition_penalty=1.15)
       - 0.78s-1.05s natural breathing pauses so the piano pad blooms between stanzas
-      - Mono-centered broadcast EQ, compression, and -14 LUFS loudness mastering
+      - Deep Baritone Broadcast EQ (55Hz HPF, +2.2dB @ 115Hz, -2.0dB @ 280Hz, +1.2dB @ 3.2kHz, -14 LUFS)
       - Returns exact start timestamps for voice-synced stanza reveal
     """
     raw_stanzas = split_stanzas(text)
@@ -659,7 +658,7 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
     sentence_start_times = []
     raw_gen = False
 
-    # 1. Primary: Chatterbox Nano (110M CPU, tuned per-sentence sampling)
+    # 1. Primary: Chatterbox Nano (110M CPU, tuned per-sentence baritone sampling)
     try:
         from chatterbox.tts_turbo import ChatterboxTurboTTS
 
@@ -681,8 +680,8 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
             print(f"Synthesizing sentence {i+1}/{total_phrases} (starts at {sent_start_sec:.2f}s): {phrase}")
 
             gen_kwargs = {
-                "temperature": 0.65,
-                "top_p": 0.90,
+                "temperature": 0.60,
+                "top_p": 0.88,
                 "repetition_penalty": 1.15,
             }
             if ref_clip and os.path.exists(ref_clip):
@@ -721,7 +720,7 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
         sf.write("voice_raw.wav", np.concatenate(audio_segments), sr)
 
         if os.path.exists("voice_raw.wav") and os.path.getsize("voice_raw.wav") > 2000:
-            print("Generated clean studio Chatterbox Nano voiceover successfully!")
+            print("Generated clean deep-baritone Chatterbox Nano voiceover successfully!")
             raw_gen = True
     except Exception as e:
         print(f"Chatterbox Nano warning ({e}), falling back to Edge-TTS...")
@@ -746,19 +745,20 @@ def generate_chatterbox_voiceover(title_word, text, caption_text):
         except Exception as e2:
             print(f"Fallback TTS failed: {e2}")
 
-    # 3. Mono-Centered Close-Mic Broadcast Warmth Chain (zero phase delay, zero metallic echo)
+    # 3. Mono-Centered Deep Baritone Broadcast Mastering Chain (zero phase delay, zero metallic echo)
     if raw_gen:
         try:
             subprocess.run([
                 "ffmpeg", "-y", "-i", "voice_raw.wav",
                 "-af", (
                     "aformat=sample_rates=44100:channel_layouts=mono,"
-                    "highpass=f=75,"
-                    "equalizer=f=180:width_type=o:w=1.2:g=2.5,"
-                    "equalizer=f=320:width_type=o:w=1.0:g=-1.5,"
+                    "highpass=f=55,"
+                    "equalizer=f=115:width_type=o:w=1.2:g=2.2,"
+                    "equalizer=f=280:width_type=o:w=1.1:g=-2.0,"
+                    "equalizer=f=3200:width_type=o:w=1.4:g=1.2,"
                     "equalizer=f=6500:width_type=o:w=1.4:g=-3.0,"
-                    "treble=g=1.8:f=10500,"
-                    "acompressor=threshold=0.125:ratio=2.5:attack=15:release=180:makeup=1.25,"
+                    "treble=g=1.5:f=10500,"
+                    "acompressor=threshold=0.125:ratio=2.4:attack=18:release=200:makeup=1.25,"
                     "loudnorm=I=-14:TP=-1.5:LRA=7,"
                     "pan=stereo|c0=c0|c1=c0"
                 ),
@@ -1032,16 +1032,17 @@ def render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
         f"fade=t=out:st={video_fade_start:.2f}:d={VIDEO_FADE_DURATION}[v]"
     )
 
-    # Studio Sidechain Vocal-Pocket Mix:
-    # 1. Centered mono-mastered voice split into main path + sidechain detector
-    # 2. Felt-piano gets a -4.5dB midrange vocal pocket (1200Hz), stereo width, and automatic sidechain ducking
+    # Deep-Baritone Studio Sidechain Vocal-Pocket Mix:
+    # 1. Centered mono-mastered baritone voice split into main path + sidechain detector
+    # 2. Felt-piano uses highpass=90Hz (clears space for sub-120Hz baritone chest tone),
+    #    a -4.5dB midrange vocal pocket (1200Hz), stereo width, and automatic sidechain ducking
     # 3. ASMR rain layer sits at ASMR_VOLUME (0.05 default; set 0.00 at top for pure piano) with 0.08Hz 3D drift
     a_filter = (
         f"[3:a]aformat=sample_rates=44100:channel_layouts=stereo,"
         f"adelay={adelay_ms}|{adelay_ms},apad=whole_dur={total_duration:.2f},"
         f"asplit=2[voice_main][voice_sc];"
         f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-        f"highpass=f=45,"
+        f"highpass=f=90,"
         f"equalizer=f=1200:width_type=o:w=1.8:g=-4.5,"
         f"lowpass=f=4200,"
         f"extrastereo=m=1.30,"
@@ -1221,7 +1222,7 @@ def upload_video_with_fallback():
 def main():
     ensure_assets()
 
-    # Step 1: Generate Studio Chatterbox Nano Voiceover FIRST & capture exact stanza timestamps
+    # Step 1: Generate Deep-Baritone Chatterbox Nano Voiceover FIRST & capture exact stanza timestamps
     sentence_start_times = generate_chatterbox_voiceover(title, overlay_text, caption)
     vo_duration = get_duration("voice.mp3")
 
@@ -1232,10 +1233,10 @@ def main():
     # Step 3: Download verified real camera footage & audio tracks matched to total_duration
     matched_niche = detect_niche_keyword()
     download_visual_background(total_duration)
-    fetch_asmr_audio(matched_niche, total_duration)
+    fetch_asmr_audio(matched_key=matched_niche, target_duration=total_duration)
     piano_file = fetch_relaxing_piano(total_duration)
 
-    # Step 4: Render final video with 0.35s loop micro-dissolve & Studio Sidechain Vocal-Pocket Mix
+    # Step 4: Render final video with 0.35s loop micro-dissolve & Baritone Sidechain Vocal-Pocket Mix
     render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
     video_url = upload_video_with_fallback()
     print(f"Final Hosted Video URL: {video_url}")
