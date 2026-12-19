@@ -1,9 +1,14 @@
 import os
+import io
 import re
 import sys
 import glob
 import json
-import asyncio
+import time
+import math
+import zlib
+import base64
+import struct
 import random
 import urllib.parse
 import textwrap
@@ -13,63 +18,92 @@ import subprocess
 import soundfile as sf
 import numpy as np
 
-# 1. Auto-sanitize CLOUDINARY_URL BEFORE importing cloudinary
-raw_cloud = os.environ.get("CLOUDINARY_URL", "").strip().strip('"').strip("'")
-if raw_cloud.startswith("CLOUDINARY_URL="):
-    raw_cloud = raw_cloud.split("CLOUDINARY_URL=", 1)[1].strip().strip('"').strip("'")
-os.environ["CLOUDINARY_URL"] = raw_cloud
+
+# ============================================================================
+# 1. CLOUDINARY CONFIGURATION
+# ============================================================================
+
+raw_cloud_url = os.environ.get("CLOUDINARY_URL", "").strip()
+
+if raw_cloud_url.startswith("CLOUDINARY_URL="):
+    raw_cloud_url = raw_cloud_url.split("CLOUDINARY_URL=", 1)[1].strip()
+
+raw_cloud_url = (
+    raw_cloud_url.replace("<", "")
+    .replace(">", "")
+    .strip('"')
+    .strip("'")
+    .strip()
+)
+
+if raw_cloud_url:
+    os.environ["CLOUDINARY_URL"] = raw_cloud_url
 
 import cloudinary
 import cloudinary.uploader
 
-try:
-    if raw_cloud.startswith("cloudinary://") and "@" in raw_cloud:
-        creds, cloud_name = raw_cloud.replace("cloudinary://", "", 1).split("@", 1)
-        api_key, api_secret = creds.split(":", 1)
+if raw_cloud_url.startswith("cloudinary://") and "@" in raw_cloud_url:
+    try:
+        creds_part, cloud_name = raw_cloud_url.replace(
+            "cloudinary://", "", 1
+        ).split("@", 1)
+        api_key, api_secret = creds_part.split(":", 1)
         cloudinary.config(
             cloud_name=cloud_name.strip(),
             api_key=api_key.strip(),
             api_secret=api_secret.strip(),
             secure=True
         )
-except Exception as e:
-    print(f"Cloudinary URL parse warning: {e}")
+    except Exception as e:
+        print(f"Cloudinary URL parse warning: {e}")
 
-# 2. Load payload sent from Google Sheets
+
+# ============================================================================
+# 2. GOOGLE SHEETS / MAKE.COM PAYLOAD
+# ============================================================================
+
 raw_payload = os.environ.get("PAYLOAD_JSON", "{}")
+
 try:
     payload = json.loads(raw_payload) if raw_payload else {}
 except Exception:
     payload = {}
 
-row_id = str(payload.get("row_id", "1")).strip()
-title = str(payload.get("title", "Dépaysement")).strip()
-niche = str(payload.get("niche", "soul searching")).strip()
-overlay_text = str(payload.get(
-    "overlay_text",
-    "There's a word in French… Dépaysement. It's the dizzy feeling of being somewhere unfamiliar, far from everything that tells you who you are."
-)).strip()
-search_keyword = str(payload.get("search_keyword", "lone traveler")).strip()
-fallback_keyword = str(payload.get("fallback_keyword", "rain")).strip()
-caption = str(payload.get(
-    "caption",
-    "Dépaysement | French\nThe dizzy feeling of being far from everything familiar. #wordsoftheworld #reels"
-)).strip()
+if not isinstance(payload, dict):
+    payload = {}
 
-PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip().strip('"').strip("'")
-FREESOUND_API_KEY = os.environ.get("FREESOUND_API_KEY", "").strip().strip('"').strip("'")
+row_id = str(payload.get("row_id") or "1").strip()
+title = str(payload.get("title") or "Dépaysement").strip()
+niche = str(payload.get("niche") or "soul searching").lower().strip()
+raw_phonetic = str(payload.get("phonetic") or "").strip()
+raw_tts_phonetic = str(payload.get("tts_phonetic") or "").strip()
 
-PRIMARY_MAKE_WEBHOOK = "https://hook.us2.make.com/ga5opcigaf8fw3keq4zh5x5uy2r6gs24"
-raw_webhook = os.environ.get("MAKE_WEBHOOK_URL", "").strip().strip('"').strip("'")
-if raw_webhook.startswith("MAKE_WEBHOOK_URL="):
-    raw_webhook = raw_webhook.split("MAKE_WEBHOOK_URL=", 1)[1].strip().strip('"').strip("'")
-MAKE_WEBHOOK_URL = raw_webhook if raw_webhook.startswith("http") else PRIMARY_MAKE_WEBHOOK
+overlay_text = str(
+    payload.get("overlay_text")
+    or "There's a word in French… Dépaysement.\n\nIt's the dizzy feeling of being somewhere unfamiliar."
+).strip()
 
-VO_START_DELAY = 0.6          # Fast-Hook: Voiceover starts at 0.6 seconds (600ms)
-EXTRA_TAIL_SECONDS = 4.0      # Extra 4.0 seconds of calm ASMR + Piano after voiceover finishes
-AUDIO_FADE_DURATION = 1.50    # Smooth 1.50s audio fade-out so piano & rain end softly
-VIDEO_FADE_DURATION = 0.35    # 0.35s micro-dissolve for seamless infinite-looping (+1.15s reading time)
+search_keyword = str(
+    payload.get("search_keyword")
+    or "rain drops window dark night"
+).strip()
 
+caption = str(
+    payload.get("caption")
+    or "Take a deep breath and relax. #relaxing #asmr #dailycalm #reels"
+).strip()
+
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+FREESOUND_API_KEY = os.environ.get("FREESOUND_API_KEY", "").strip()
+MAKE_WEBHOOK_URL = os.environ.get("MAKE_WEBHOOK_URL", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "").strip()
+UPLOAD_PROVIDER = os.environ.get("UPLOAD_PROVIDER", "auto").strip().lower()
+
+
+# ============================================================================
+# 3. ENVIRONMENT HELPERS
+# ============================================================================
 
 def _env_float(name, default):
     try:
@@ -88,70 +122,204 @@ def _env_int(name, default):
 
 
 # ============================================================================
-# CHATTERBOX STANDARD VOICE & CLARITY SETTINGS
+# 4. VOICE GENERATION (KOKORO-82M + LAVASR 48 KHZ + SPOTIFY PEDALBOARD)
 # ============================================================================
-VOICE_MODEL = os.environ.get("VOICE_MODEL", "standard").strip().lower()
-VOICE_TEMPERATURE = _env_float("VOICE_TEMPERATURE", 0.72)
-VOICE_EXAGGERATION = _env_float("VOICE_EXAGGERATION", 0.36)
-VOICE_CFG_WEIGHT = _env_float("VOICE_CFG_WEIGHT", 0.45)
 
-VOICE_CANDIDATES = max(1, _env_int("VOICE_CANDIDATES", 2))
-VOICE_SEED = _env_int("VOICE_SEED", 1234)
-ALLOW_VOICE_FALLBACK = os.environ.get("ALLOW_VOICE_FALLBACK", "0").strip() == "1"
-DEFAULT_VOICE_GENDER = str(payload.get("voice_preset", "male")).strip().lower()
-VOICE_REPORT = os.environ.get("VOICE_REPORT", "1").strip() != "0"
+_tts_payload = payload.get("gemini_tts") if isinstance(payload.get("gemini_tts"), dict) else {}
+_lavasr_payload = payload.get("lavasr") if isinstance(payload.get("lavasr"), dict) else {}
+_master_payload = payload.get("mastering") if isinstance(payload.get("mastering"), dict) else {}
 
-VOICE_REFERENCE_FILE = os.environ.get("VOICE_REFERENCE_FILE", "").strip()
-REFERENCE_CANDIDATES = [
-    "voice_ref - Copy (3).mp3",
-    "voice_ref.mp3",
-    "voice_ref.wav",
-    "voice_ref_clean.wav",
-    "voice_ref_clean.mp3",
-    "voice_ref.m4a",
-    "ref.wav",
-    "ref.mp3",
-    "audio/voice_ref - Copy (3).mp3",
-    "audio/voice_ref.wav",
-    "audio/voice_ref.mp3",
-]
 
-VOICE_SPEED = min(1.0, max(0.6, _env_float("VOICE_SPEED", 0.94)))
-STANZA_PAUSE_SEC = _env_float("STANZA_PAUSE_SEC", 1.05)
-FINAL_STANZA_PAUSE_SEC = _env_float("FINAL_PAUSE_SEC", 1.45)
+def _cfg_bool(d, key, env_name, default):
+    if key in d and d[key] is not None and d[key] != "":
+        val = d[key]
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ("1", "true", "yes", "on")
+    env_val = os.environ.get(env_name, "").strip()
+    if env_val != "":
+        return env_val.lower() in ("1", "true", "yes", "on")
+    return default
 
-SPECTRAL_MATCH_STRENGTH = _env_float("SPECTRAL_MATCH_STRENGTH", 0.35)
-SPECTRAL_MATCH_MAX_DB = 2.5
-VOICE_ROOM = max(0.0, min(0.3, _env_float("VOICE_ROOM", 0.0)))
 
-# Strict filter to reject CGI, 3D renders, cartoons, AI, and abstract loops on Pixabay
+def _cfg_float(d, key, env_name, default):
+    if key in d and d[key] not in (None, ""):
+        try:
+            return float(d[key])
+        except Exception:
+            pass
+    return _env_float(env_name, default)
+
+
+def _cfg_int(d, key, env_name, default):
+    if key in d and d[key] not in (None, ""):
+        try:
+            return int(d[key])
+        except Exception:
+            pass
+    return _env_int(env_name, default)
+
+
+def _coerce_blend_spec(raw_blend):
+    if isinstance(raw_blend, list):
+        parts = []
+        for item in raw_blend:
+            if isinstance(item, dict):
+                v = str(item.get("voice") or "").strip()
+                w = item.get("weight", 1.0)
+                if v:
+                    parts.append(f"{v}:{w}")
+            elif str(item).strip():
+                parts.append(str(item).strip())
+        return ",".join(parts)
+    if isinstance(raw_blend, dict):
+        return ",".join(f"{k}:{v}" for k, v in raw_blend.items() if str(k).strip())
+    return str(raw_blend or "").strip()
+
+
+# Primary TTS: Gemini 3.8 Flash TTS (Interactions API v1beta); Secondary fallback: Kokoro-82M + LavaSR
+TTS_PRIMARY = (
+    str(payload.get("tts_primary") or os.environ.get("TTS_PRIMARY", "gemini")).strip().lower()
+)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_TTS_MODEL = (
+    str(_tts_payload.get("model") or payload.get("gemini_tts_model") or os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"))
+    .strip()
+)
+GEMINI_TTS_VOICE = (
+    str(_tts_payload.get("voice") or payload.get("gemini_voice") or os.environ.get("GEMINI_TTS_VOICE", "riko"))
+    .strip()
+)
+_gem_speed_fallback = _cfg_float(payload, "gemini_speed", "GEMINI_TTS_SPEED", 1.1)
+GEMINI_TTS_SPEED = min(2.0, max(0.5, _cfg_float(_tts_payload, "speed", "GEMINI_TTS_SPEED", _gem_speed_fallback)))
+GEMINI_TTS_STYLE = (
+    str(
+        _tts_payload.get("style")
+        if "style" in _tts_payload
+        else (payload.get("gemini_tts_style") if "gemini_tts_style" in payload else os.environ.get("GEMINI_TTS_STYLE", "calm, warm midnight whisper"))
+    )
+    .strip()
+)
+GEMINI_TTS_TIMEOUT = max(15, _cfg_int(_tts_payload, "timeout", "GEMINI_TTS_TIMEOUT", 60))
+GEMINI_TTS_MAX_RETRIES = max(0, min(5, _cfg_int(_tts_payload, "max_retries", "GEMINI_TTS_MAX_RETRIES", 1)))
+GEMINI_SINGLE_CALL = _cfg_bool(_tts_payload, "single_call", "GEMINI_SINGLE_CALL", True)
+GEMINI_TTS_DELAY = max(0.0, min(5.0, _cfg_float(_tts_payload, "delay_sec", "GEMINI_TTS_DELAY", 0.25)))
+GEMINI_USE_LAVASR = _cfg_bool(_tts_payload, "use_lavasr", "GEMINI_USE_LAVASR", False)
+
+# Kokoro-82M + LavaSR Nicole-George Midnight Studio configuration (Secondary fallback)
+KOKORO_BLEND = (
+    _coerce_blend_spec(payload.get("kokoro_blend"))
+    or os.environ.get("KOKORO_BLEND", "af_nicole:0.65,bm_george:0.45").strip()
+)
+KOKORO_LANG = str(payload.get("lang") or os.environ.get("KOKORO_LANG", "en-us")).strip()
+KOKORO_SPEED = min(2.0, max(0.5, _cfg_float(payload, "speed", "KOKORO_SPEED", 1.15)))
+KOKORO_SENTENCE_PAUSE = max(0.0, min(3.0, _cfg_float(payload, "sentence_pause", "KOKORO_SENTENCE_PAUSE", 0.65)))
+KOKORO_CLAUSE_PAUSE = max(0.0, min(2.0, _cfg_float(payload, "clause_pause", "KOKORO_CLAUSE_PAUSE", 0.15)))
+KOKORO_TRIM = _cfg_bool(payload, "trim", "KOKORO_TRIM", True)
+
+USE_LAVASR = _cfg_bool(_lavasr_payload, "enabled", "USE_LAVASR", True)
+LAVASR_KEEP_24K = _cfg_bool(_lavasr_payload, "keep_24k", "LAVASR_KEEP_24K", False)
+LAVASR_DENOISE = _cfg_bool(_lavasr_payload, "denoise", "LAVASR_DENOISE", False)
+LAVASR_CUTOFF = _cfg_int(_lavasr_payload, "cutoff_hz", "LAVASR_CUTOFF", 4000)
+LAVASR_TRANSITION_BINS = max(16, min(1024, _cfg_int(_lavasr_payload, "transition_bins", "LAVASR_TRANSITION_BINS", 256)))
+LAVASR_INTRA_THREADS = max(1, min(16, _env_int("LAVASR_INTRA_THREADS", 4)))
+LAVASR_INTER_THREADS = max(1, min(8, _env_int("LAVASR_INTER_THREADS", 1)))
+
+VOICE_PITCH_SEMITONES = _cfg_float(_master_payload, "pitch_semitones", "VOICE_PITCH_SEMITONES", -0.5)
+VOICE_TEMPO = min(2.0, max(0.5, _cfg_float(_master_payload, "tempo", "VOICE_TEMPO", 1.0)))
+
+# Spotify Pedalboard vocal mastering & pre-edit controls ("nicole_adam_midnight" default)
+USE_PEDALBOARD = _cfg_bool(_master_payload, "enable_mastering", "USE_PEDALBOARD", True)
+PEDALBOARD_PRESET = (
+    str(_master_payload.get("preset") or os.environ.get("PEDALBOARD_PRESET", "nicole_adam_midnight"))
+    .strip()
+    .lower()
+)
+VOICE_TRIM_START_SEC = max(0.0, _cfg_float(_master_payload, "trim_start_sec", "VOICE_TRIM_START_SEC", 0.0))
+VOICE_TRIM_END_SEC = max(0.0, _cfg_float(_master_payload, "trim_end_sec", "VOICE_TRIM_END_SEC", 0.0))
+VOICE_STRIP_SILENCE = _cfg_bool(_master_payload, "strip_silence", "VOICE_STRIP_SILENCE", False)
+VOICE_SILENCE_DB = _cfg_float(_master_payload, "silence_db", "VOICE_SILENCE_DB", -42.0)
+VOICE_FADE_IN_MS = max(0.0, _cfg_float(_master_payload, "fade_in_ms", "VOICE_FADE_IN_MS", 0.0))
+VOICE_FADE_OUT_MS = max(0.0, _cfg_float(_master_payload, "fade_out_ms", "VOICE_FADE_OUT_MS", 0.0))
+
+
+# ============================================================================
+# 5. PACING, MASTERING, VISUAL STYLE & GOOGLE DRIVE SCENES
+# ============================================================================
+
+STANZA_PAUSE_SEC = _env_float("STANZA_PAUSE_SEC", 0.70)
+FINAL_STANZA_PAUSE_SEC = _env_float("FINAL_PAUSE_SEC", 0.90)
+VOICE_ROOM = max(0.0, min(0.6, _cfg_float(_master_payload, "room_wet", "VOICE_ROOM", 0.0)))
+VOICE_ROOM_SIZE = max(0.0, min(1.0, _cfg_float(_master_payload, "room_size", "VOICE_ROOM_SIZE", 0.15)))
+
+# Studio Video & Audio Mix Timing (0.4s pre-roll + 1.2s tail pad + -21 dB ducked music bed)
+VO_START_DELAY = max(0.0, _cfg_float(_master_payload, "pre_roll_sec", "VO_START_DELAY", 0.40))
+EXTRA_TAIL_SECONDS = max(0.0, _cfg_float(_master_payload, "tail_pad_sec", "EXTRA_TAIL_SECONDS", 1.20))
+AUDIO_FADE_DURATION = _env_float("AUDIO_FADE_DURATION", 1.50)
+VIDEO_FADE_DURATION = _env_float("VIDEO_FADE_DURATION", 0.35)
+MUSIC_TRACK = (
+    str(payload.get("music_track") or _master_payload.get("music_id") or "").strip()
+    or os.environ.get("MUSIC_TRACK", "rotate").strip()
+)
+MUSIC_GAIN_DB = _cfg_float(_master_payload, "music_gain_db", "MUSIC_GAIN_DB", -21.0)
+MUSIC_DUCKING = _cfg_bool(_master_payload, "music_ducking", "MUSIC_DUCKING", True)
+ASMR_VOLUME = max(0.0, min(0.3, _env_float("ASMR_VOLUME", 0.0)))
+
+# Typography, Background Animation & Visual Grade: "whisprs" (default), "editorial_italic", or "legacy_stacked"
+CAPTION_STYLE = (
+    os.environ.get("CAPTION_STYLE", "").strip().lower()
+    or str(payload.get("caption_style") or "whisprs").strip().lower()
+)
+TITLE_COLOR = (
+    str(payload.get("title_color") or os.environ.get("TITLE_COLOR", "#FFD43B")).strip()
+    or "#FFD43B"
+)
+TITLE_FONT_SIZE = _env_int("TITLE_FONT_SIZE", 76)
+PHONETIC_FONT_SIZE = _env_int("PHONETIC_FONT_SIZE", 30)
+TTS_PHONETICS = (
+    str(payload.get("tts_phonetics") or os.environ.get("TTS_PHONETICS", "auto")).strip().lower()
+    or "auto"
+)
+WATERMARK_TEXT = (
+    os.environ.get("WATERMARK_TEXT", "").strip()
+    or str(payload.get("watermark") or "").strip()
+)
+BG_ANIMATION = os.environ.get("BG_ANIMATION", "1").strip() != "0"
+BG_SLOW_FACTOR = max(1.0, min(3.0, _env_float("BG_SLOW_FACTOR", 1.85)))
+BG_MOTION_ZOOM = max(0.0, min(0.05, _env_float("BG_MOTION_ZOOM", 0.016)))
+LAST_STANZA_SPLIT_OFFSETS = []
+
+# Google Drive / External Per-Line Scene Hosting
+GDRIVE_SERVICE_ACCOUNT_JSON = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "").strip()
+GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+GDRIVE_WEBAPP_URL = os.environ.get("GDRIVE_WEBAPP_URL", "").strip()
+SCENE_BASE_URL = os.environ.get("SCENE_BASE_URL", "").strip()
+
+
+# ============================================================================
+# 7. VISUAL FILTERING & ASMR QUERIES
+# ============================================================================
+
 BANNED_VISUAL_TAGS = {
-    "animation", "animated", "cartoon", "anime", "3d", "cgi", "render",
-    "illustration", "drawing", "sketch", "painting", "art", "abstract",
-    "fractal", "vj", "neon", "cyberpunk", "sci-fi", "fantasy", "ai",
-    "generated", "digital", "graphic", "motion graphics", "particles",
-    "matrix", "tunnel", "kaleidoscope", "geometry", "game", "virtual"
+    "animation", "animated", "cartoon", "anime",
+    "3d", "cgi", "render", "illustration",
+    "drawing", "sketch", "painting", "art",
+    "abstract", "fractal", "vj", "neon",
+    "cyberpunk", "sci-fi", "fantasy", "ai",
+    "generated", "digital", "graphic",
+    "motion graphics", "particles",
+    "matrix", "tunnel", "kaleidoscope",
+    "geometry", "game", "virtual"
 }
 
-NICHE_AUDIO_MAP = {
+ASMR_QUERY_MAP = {
     "rain": "gentle rain falling window ambient asmr",
     "ocean": "calm ocean waves beach water ambient",
     "water": "gentle stream river flowing water nature",
     "forest": "forest wind birds leaves nature ambient",
     "fire": "cozy fireplace crackling wood fire asmr",
     "night": "night crickets calm wind ambient",
-    "snow": "soft winter wind snow ambient",
-    "soul searching": "gentle night wind rain window ambient asmr",
-    "relationship": "cozy fireplace warm rain ambient asmr",
-    "healing": "gentle stream forest birds nature ambient",
-    "gratitude": "morning forest birds gentle breeze ambient",
-    "longing": "gentle rain falling window dark night ambient",
-    "motivation": "calm ocean waves wind nature ambient",
-    "love": "soft fireplace crackling gentle rain ambient",
-    "self-love": "gentle rain leaves forest breeze ambient",
-    "hope": "morning birds gentle water stream ambient",
-    "nostalgia": "vinyl crackle gentle rain window ambient",
-    "solitude": "quiet night wind crickets calm ambient"
+    "snow": "soft winter wind snow ambient"
 }
 
 PARALINGUISTIC_TAG_RE = re.compile(
@@ -159,456 +327,982 @@ PARALINGUISTIC_TAG_RE = re.compile(
     flags=re.IGNORECASE
 )
 
-# 1. Smooth Acoustic Phonetic Map for Voiceover (unbroken single-breath reading)
-SMOOTH_SPOKEN_MAP = {
-    # French (17)
-    "Dépaysement": "daypaizmahn",
-    "Retrouvailles": "ruhtroovigh",
-    "Sillage": "seeyahzh",
-    "L'esprit de l'escalier": "lespree duh leskahlyay",
-    "Coup de foudre": "koo duh foodruh",
-    "Lâcher prise": "lahshay preez",
-    "Tu me manques": "too muh mahnk",
-    "Épanouissement": "aypahnweesmahn",
-    "Douceur de vivre": "doosur duh veevruh",
-    "Chagrin": "shahgran",
-    "Ennui": "ahnwee",
-    "Apaisement": "ahpaizmahn",
-    "Tendresse": "tahndress",
-    "Souvenir": "soovuhneer",
-    "Âme sœur": "ahm sur",
-    "Éphémère": "ayfehmair",
-    "Au revoir": "oh ruhvwar",
 
-    # Spanish (17)
-    "Sobremesa": "sohbreh mehsah",
-    "Duende": "dwenday",
-    "Querencia": "kehrenseeah",
-    "Anhelo": "ahnehloh",
-    "Desvelo": "desvehloh",
-    "Ojalá": "oh hahlah",
-    "Madrugada": "mahdroogahdah",
-    "Alma gemela": "ahlmah hehmehlah",
-    "Corazonada": "kohrahsohnahdah",
-    "Desahogo": "desah ohgoh",
-    "Aguante": "ahgwahntay",
-    "Amanecer": "ahmahnehser",
-    "Echar de menos": "ehchar day mehnohs",
-    "Ilusión": "eeloosyohn",
-    "Despedida": "despehdeedah",
-    "Soledad": "sohlehdahd",
-    "Empezar de cero": "empehsar day sehroh",
+# ============================================================================
+# 8. FONT DOWNLOAD & SELECTION
+# ============================================================================
 
-    # Italian (17 + inline words)
-    "Dolce far niente": "dohlchay far nyentay",
-    "Sprezzatura": "spretsahtoorah",
-    "Ti voglio bene": "tee vohlyoh behnay",
-    "Struggimento": "stroodjeementoh",
-    "Meraviglia": "mehrahveelyah",
-    "Rimpianto": "reempyahntoh",
-    "Cogli l'attimo": "kohlyee lahteemoh",
-    "Pazienza": "pahtsyentsah",
-    "Rinascita": "reenahsheetah",
-    "Smarrimento": "zmahreementoh",
-    "Insieme": "eensyehmay",
-    "Fidarsi": "feedarsee",
-    "Coraggio": "kohrahdjoh",
-    "cuore": "kwohray",
-    "Disgelo": "deezjehloh",
-    "Speranza": "spehrahntsah",
-    "Incanto": "eenkahntoh",
-    "Ritrovarsi": "reetrohvarsee",
+FONT_DOWNLOAD_SPECS = [
+    (
+        "KalamBold.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Bold.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf",
+        ],
+    ),
+    (
+        "Kalam.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/courgette/Courgette-Regular.ttf",
+        ],
+    ),
+    (
+        "CrimsonItalic.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Italic.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/lora/Lora-Italic%5Bwght%5D.ttf",
+        ],
+    ),
+    (
+        "DancingScript.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/dancingscript/DancingScript%5Bwght%5D.ttf",
+        ],
+    ),
+    (
+        "PoetrySerif.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Regular.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/lora/Lora%5Bwght%5D.ttf",
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/cormorantgaramond/CormorantGaramond%5Bwght%5D.ttf",
+        ],
+    ),
+    (
+        "KleeOneSemiBold.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/kleeone/KleeOne-SemiBold.ttf",
+        ],
+    ),
+    (
+        "ZenMaruGothicBold.ttf",
+        [
+            "https://raw.githubusercontent.com/google/fonts/main/ofl/zenmarugothic/ZenMaruGothic-Bold.ttf",
+        ],
+    ),
+]
 
-    # Japanese (17)
-    "木漏れ日": "komorebi",
-    "一期一会": "icheego icheeay",
-    "侘び寂び": "wahbee sahbee",
-    "物の哀れ": "mohno no ahwahray",
-    "生き甲斐": "eekeegigh",
-    "懐かしい": "nahtsookahshee",
-    "七転び八起き": "nahnah kohrobee yah ohkee",
-    "切ない": "setsoonigh",
-    "面影": "ohmohkahgay",
-    "以心伝心": "eesheen densheen",
-    "初心": "shohsheen",
-    "儚い": "hahkahnigh",
-    "余韻": "yoheen",
-    "絆": "keezoonah",
-    "見守る": "meemahmohroo",
-    "遠回り": "tohmahwahree",
-    "有り難う": "ahreegahtoh",
 
-    # Portuguese (16 + inline words)
-    "Saudade": "sowdahjee",
-    "Cafuné": "kahfooneh",
-    "Desabafar": "dehzahbahfar",
-    "Aconchego": "ahkohnshaygoh",
-    "Companheiro": "kohmpahnyayroh",
-    "com pão": "kohm pown",
-    "Amor próprio": "ahmor prohpreeoh",
-    "Desenrascanço": "dezenrahskahnsoh",
-    "Mágoa": "mahgwah",
-    "Desassossego": "dehzahsohsaygoh",
-    "Sossego": "sohsaygoh",
-    "Dengo": "dengoh",
-    "Fôlego": "fohlehgoh",
-    "Gratidão": "grahcheedown",
-    "Perdoar": "perdohar",
-    "Adeus": "ahdayoos",
-    "a Deus": "ah dayoos",
-    "Lembrança": "lembrahnsah",
-    "lembranças": "lembrahnsahs",
-
-    # Hindi (16)
-    "इंतज़ार": "intehzaar",
-    "बिछोह": "beechoh",
-    "सुकून": "sookoon",
-    "तलाश": "tuhlaash",
-    "हौसला": "hawslah",
-    "अपनापन": "upnahpun",
-    "सब्र": "subruh",
-    "ठहराव": "tehraav",
-    "फ़िक्र": "fikruh",
-    "अधूरा": "uhdhoorah",
-    "संजोना": "sunjohnah",
-    "मरहम": "murhum",
-    "निभाना": "nibhaanah",
-    "कशिश": "kushish",
-    "तन्हाई": "tunhaaee",
-    "उम्मीद": "oomeed"
-}
-
-# 2. Clean Hyphenated Pronunciation Guide for On-Screen Editorial Subtitle
-DISPLAY_PRONUNCIATION_MAP = {
-    # French (17)
-    "Dépaysement": "day-paiz-mahn",
-    "Retrouvailles": "ruh-troo-vigh",
-    "Sillage": "see-yahzh",
-    "L'esprit de l'escalier": "les-pree duh les-kal-yay",
-    "Coup de foudre": "koo duh food-ruh",
-    "Lâcher prise": "lah-shay preez",
-    "Tu me manques": "too muh mahnk",
-    "Épanouissement": "ay-pah-nwees-mahn",
-    "Douceur de vivre": "doo-sur duh vee-vruh",
-    "Chagrin": "shah-gran",
-    "Ennui": "ahn-wee",
-    "Apaisement": "ah-paiz-mahn",
-    "Tendresse": "tahn-dress",
-    "Souvenir": "soo-vuh-neer",
-    "Âme sœur": "ahm sur",
-    "Éphémère": "ay-feh-mair",
-    "Au revoir": "oh ruh-vwar",
-
-    # Spanish (17)
-    "Sobremesa": "soh-breh-meh-sah",
-    "Duende": "dwen-day",
-    "Querencia": "keh-ren-see-ah",
-    "Anhelo": "ah-neh-loh",
-    "Desvelo": "des-veh-loh",
-    "Ojalá": "oh-hah-lah",
-    "Madrugada": "mah-droo-gah-dah",
-    "Alma gemela": "ahl-mah heh-meh-lah",
-    "Corazonada": "koh-rah-soh-nah-dah",
-    "Desahogo": "des-ah-oh-goh",
-    "Aguante": "ah-gwan-tay",
-    "Amanecer": "ah-mah-neh-ser",
-    "Echar de menos": "eh-char day meh-nohs",
-    "Ilusión": "ee-loo-syohn",
-    "Despedida": "des-peh-dee-dah",
-    "Soledad": "soh-leh-dahd",
-    "Empezar de cero": "em-peh-sar day seh-roh",
-
-    # Italian (17)
-    "Dolce far niente": "dohl-chay far nyen-tay",
-    "Sprezzatura": "spret-sah-too-rah",
-    "Ti voglio bene": "tee vohl-yoh beh-nay",
-    "Struggimento": "strood-jee-men-toh",
-    "Meraviglia": "meh-rah-veel-yah",
-    "Rimpianto": "reem-pyahn-toh",
-    "Cogli l'attimo": "kohl-yee laht-tee-moh",
-    "Pazienza": "pah-tsyen-tsah",
-    "Rinascita": "ree-nah-shee-tah",
-    "Smarrimento": "zmar-ree-men-toh",
-    "Insieme": "een-syeh-may",
-    "Fidarsi": "fee-dar-see",
-    "Coraggio": "koh-rahd-joh",
-    "Disgelo": "deez-jeh-loh",
-    "Speranza": "speh-rahn-tsah",
-    "Incanto": "een-kahn-toh",
-    "Ritrovarsi": "ree-troh-var-see",
-
-    # Japanese (17)
-    "木漏れ日": "komorebi",
-    "一期一会": "ichigo ichie",
-    "侘び寂び": "wabi-sabi",
-    "物の哀れ": "mono no aware",
-    "生き甲斐": "ikigai",
-    "懐かしい": "natsukashii",
-    "七転び八起き": "nana korobi ya oki",
-    "切ない": "setsunai",
-    "面影": "omokage",
-    "以心伝心": "ishin denshin",
-    "初心": "shoshin",
-    "儚い": "hakanai",
-    "余韻": "yoin",
-    "絆": "kizuna",
-    "見守る": "mimamoru",
-    "遠回り": "toomawari",
-    "有り難う": "arigatou",
-
-    # Portuguese (16)
-    "Saudade": "sow-dah-jee",
-    "Cafuné": "kah-foo-neh",
-    "Desabafar": "deh-zah-bah-far",
-    "Aconchego": "ah-kohn-shay-goh",
-    "Companheiro": "kohm-pah-nyay-roh",
-    "Amor próprio": "ah-mor proh-pree-oh",
-    "Desenrascanço": "deh-zen-rah-skahn-soh",
-    "Mágoa": "mah-gwah",
-    "Desassossego": "deh-zah-soh-say-goh",
-    "Sossego": "soh-say-goh",
-    "Dengo": "den-goh",
-    "Fôlego": "foh-leh-goh",
-    "Gratidão": "grah-chee-down",
-    "Perdoar": "per-doh-ar",
-    "Adeus": "ah-day-oos",
-    "Lembrança": "lem-brahn-sah",
-
-    # Hindi (16)
-    "इंतज़ार": "intezaar",
-    "बिछोह": "bichoh",
-    "सुकून": "sukoon",
-    "तलाश": "talaash",
-    "हौसला": "hausla",
-    "अपनापन": "apnapan",
-    "सब्र": "sabr",
-    "ठहराव": "thehrav",
-    "फ़िक्र": "fikr",
-    "अधूरा": "adhoora",
-    "संजोना": "sanjona",
-    "मरहम": "murhum",
-    "निभाना": "nibhana",
-    "कशिश": "kashish",
-    "तन्हाई": "tanhai",
-    "उम्मीद": "ummeed"
-}
+def _ffmpeg_fontfile(path):
+    """Escapes font path for FFmpeg filtergraph (handles Windows drive colon cleanly)."""
+    p = str(path).replace("\\", "/")
+    if len(p) >= 2 and p[1] == ":":
+        p = p[0] + "\\:" + p[2:]
+    return p
 
 
 def ensure_assets():
-    """Downloads Poetic Serif Font and builds Merged Hindi+Latin Serif Font."""
-    font_path = "PoetrySerif.ttf"
-
-    if not os.path.exists(font_path) or os.path.getsize(font_path) < 40_000:
-        font_urls = [
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsontext/CrimsonText-Regular.ttf",
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/lora/Lora%5Bwght%5D.ttf",
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/cormorantgaramond/CormorantGaramond%5Bwght%5D.ttf"
-        ]
+    """Downloads caption, italic serif, CJK, and watermark fonts if not already present."""
+    for font_path, font_urls in FONT_DOWNLOAD_SPECS:
+        if os.path.exists(font_path) and os.path.getsize(font_path) >= 40_000:
+            continue
         for f_url in font_urls:
             try:
                 r = requests.get(f_url, timeout=25)
                 if r.status_code == 200 and len(r.content) > 40_000:
                     with open(font_path, "wb") as f:
                         f.write(r.content)
-                    print(f"Downloaded poetic serif font successfully from {f_url}")
+                    print(f"Downloaded font '{font_path}' from {f_url}")
                     break
             except Exception as e:
-                print(f"Font attempt skipped: {e}")
-
-    if not os.path.exists("MergedHindiSerif.ttf"):
-        try:
-            from fontTools.merge import Merger
-            latin_base = "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"
-            dev_base = "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf"
-            if os.path.exists(latin_base) and os.path.exists(dev_base):
-                merger = Merger()
-                merged = merger.merge([latin_base, dev_base])
-                merged.save("MergedHindiSerif.ttf")
-                print("Created MergedHindiSerif.ttf (Latin + Devanagari) successfully.")
-        except Exception as e:
-            print(f"Merged Hindi font build skipped: {e}")
+                print(f"Font download skipped ({font_path}): {e}")
 
 
-def get_font_for_text(line_text):
-    """Selects the right serif font per line for Latin, Japanese Kanji/Kana, or Hindi Devanagari."""
+def get_font_for_text(line_text, style=None, weight="bold"):
+    """Selects caption/title font matched to style, weight, and script (Latin, CJK, Devanagari)."""
+    active_style = (style or CAPTION_STYLE or "whisprs").strip().lower()
     if re.search(r'[\u3040-\u30ff\u4e00-\u9fff]', line_text):
-        cjk_candidates = [
+        for p in [
+            "ZenMaruGothicBold.ttf",
+            "KleeOneSemiBold.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
             "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"
-        ]
-        for p in cjk_candidates:
-            if os.path.exists(p):
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+            "C:/Windows/Fonts/YuGothB.ttc",
+            "C:/Windows/Fonts/meiryob.ttc",
+            "C:/Windows/Fonts/msgothic.ttc",
+        ]:
+            if os.path.exists(p) and os.path.getsize(p) > 20_000:
                 return p
 
     if re.search(r'[\u0900-\u097f]', line_text):
-        if os.path.exists("MergedHindiSerif.ttf"):
-            return "MergedHindiSerif.ttf"
-        dev_path = "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf"
-        if os.path.exists(dev_path):
-            return dev_path
+        dev_cands = (
+            ["Kalam.ttf", "KalamBold.ttf"]
+            if weight == "regular"
+            else ["KalamBold.ttf", "Kalam.ttf"]
+        ) + [
+            "/usr/share/fonts/truetype/noto/NotoSerifDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "C:/Windows/Fonts/NirmalaB.ttf",
+            "C:/Windows/Fonts/Nirmala.ttf",
+        ]
+        for p in dev_cands:
+            if os.path.exists(p) and os.path.getsize(p) > 20_000:
+                return p
 
-    latin_candidates = [
-        "PoetrySerif.ttf",
-        "/usr/share/fonts/truetype/ebgaramond/EBGaramond12-Regular.ttf",
-        "/usr/share/fonts/opentype/ebgaramond/EBGaramond12-Regular.otf",
-        "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
-    ]
-    for p in latin_candidates:
-        if os.path.exists(p) and os.path.getsize(p) > 20_000:
-            return p
+    if weight == "regular":
+        candidates = [
+            "Kalam.ttf",
+            "PoetrySerif.ttf",
+            "CrimsonItalic.ttf",
+            "KalamBold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "C:/Windows/Fonts/seguisym.ttf",
+        ]
+    elif active_style == "editorial_italic":
+        candidates = [
+            "CrimsonItalic.ttf",
+            "Kalam.ttf",
+            "PoetrySerif.ttf",
+            "CormorantGaramond.ttf",
+            "/usr/share/fonts/truetype/ebgaramond/EBGaramond12-Italic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+        ]
+    elif active_style == "legacy_stacked":
+        candidates = [
+            "PoetrySerif.ttf",
+            "CormorantGaramond.ttf",
+            "/usr/share/fonts/truetype/ebgaramond/EBGaramond12-Regular.ttf",
+            "/usr/share/fonts/opentype/ebgaramond/EBGaramond12-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ]
+    else:
+        candidates = [
+            "KalamBold.ttf",
+            "Kalam.ttf",
+            "CrimsonItalic.ttf",
+            "PoetrySerif.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ]
+
+    for path in candidates:
+        if os.path.exists(path) and os.path.getsize(path) > 20_000:
+            return path
+
     return "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
 
 
-def build_editorial_subtitle(title_str, overlay_str, caption_str):
-    """
-    UPGRADE 2: Builds the editorial '[ Language  •  pronunciation ]' sub-header
-    shown directly below the Yellow Title.
-    """
-    lang_label = ""
-    first_line = caption_str.splitlines()[0] if caption_str else ""
-    if "|" in first_line:
-        lang_label = first_line.split("|")[-1].strip()
+def get_watermark_font():
+    """Returns cursive signature script font for optional bottom @Handle watermark."""
+    for path in [
+        "DancingScript.ttf",
+        "CrimsonItalic.ttf",
+        "Kalam.ttf",
+        "PoetrySerif.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+    ]:
+        if os.path.exists(path) and os.path.getsize(path) > 20_000:
+            return path
+    return get_font_for_text("watermark", style=CAPTION_STYLE)
 
-    if not lang_label:
-        for l_name in ["French", "Spanish", "Italian", "Japanese", "Portuguese", "Hindi"]:
-            if l_name.lower() in f"{overlay_str} {caption_str}".lower():
-                lang_label = l_name
+
+# ============================================================================
+# 9. MULTI-LANGUAGE PHONETICS, TEXT FORMATTING & STANZA SYNC
+# ============================================================================
+
+PHONETICS_MAP = {
+    # French (17)
+    "Dépaysement": {"lang": "French", "display": "deh-payz-mahn", "tts_en": "daypayzmahn"},
+    "Retrouvailles": {"lang": "French", "display": "ruh-troo-vye", "tts_en": "ruh troovye"},
+    "Sillage": {"lang": "French", "display": "see-yazh", "tts_en": "seeyahzh"},
+    "L'esprit de l'escalier": {"lang": "French", "display": "les-pree duh les-kal-yay", "tts_en": "lespree duh leskalyay"},
+    "Coup de foudre": {"lang": "French", "display": "koo duh foo-druh", "tts_en": "koo duh foodruh"},
+    "Lâcher prise": {"lang": "French", "display": "lah-shay preez", "tts_en": "lahshay preez"},
+    "Tu me manques": {"lang": "French", "display": "too muh mahnk", "tts_en": "too muh mahnk"},
+    "Épanouissement": {"lang": "French", "display": "eh-pah-nwees-mahn", "tts_en": "epahnweesmahn"},
+    "Douceur de vivre": {"lang": "French", "display": "doo-sur duh vee-vruh", "tts_en": "doo sir duh veevruh"},
+    "Chagrin": {"lang": "French", "display": "shah-grahn", "tts_en": "shahgrahn"},
+    "Ennui": {"lang": "French", "display": "ahn-wee", "tts_en": "ahnwee"},
+    "Apaisement": {"lang": "French", "display": "ah-pez-mahn", "tts_en": "ahpezmahn"},
+    "Tendresse": {"lang": "French", "display": "tahn-dress", "tts_en": "tahndress"},
+    "Souvenir": {"lang": "French", "display": "soov-neer", "tts_en": "soovneer"},
+    "Âme sœur": {"lang": "French", "display": "ahm sur", "tts_en": "ahm sur"},
+    "Éphémère": {"lang": "French", "display": "eh-feh-mehr", "tts_en": "ehfehmehr"},
+    "Au revoir": {"lang": "French", "display": "oh ruh-vwahr", "tts_en": "oh revwahr"},
+
+    # Spanish (17)
+    "Sobremesa": {"lang": "Spanish", "display": "so-breh-meh-sah", "tts_en": "sohbreh mehsah"},
+    "Duende": {"lang": "Spanish", "display": "dwen-deh", "tts_en": "dwendeh"},
+    "Querencia": {"lang": "Spanish", "display": "keh-ren-syah", "tts_en": "kehrensyah"},
+    "Anhelo": {"lang": "Spanish", "display": "ah-neh-lo", "tts_en": "ahnehlo"},
+    "Desvelo": {"lang": "Spanish", "display": "des-veh-lo", "tts_en": "desvehlo"},
+    "Ojalá": {"lang": "Spanish", "display": "oh-hah-lah", "tts_en": "oh hah lah"},
+    "Madrugada": {"lang": "Spanish", "display": "mah-droo-gah-dah", "tts_en": "mahdroogahdah"},
+    "Alma gemela": {"lang": "Spanish", "display": "ahl-mah heh-meh-lah", "tts_en": "ahlmah hehmehlah"},
+    "Corazonada": {"lang": "Spanish", "display": "ko-rah-so-nah-dah", "tts_en": "korahsonahdah"},
+    "Desahogo": {"lang": "Spanish", "display": "deh-sah-oh-go", "tts_en": "dehsah ohgo"},
+    "Aguante": {"lang": "Spanish", "display": "ah-gwahn-teh", "tts_en": "ahgwahnteh"},
+    "Amanecer": {"lang": "Spanish", "display": "ah-mah-neh-sehr", "tts_en": "ahmahnehsehr"},
+    "Echar de menos": {"lang": "Spanish", "display": "eh-char deh meh-nos", "tts_en": "ehchar deh mehnoss"},
+    "Ilusión": {"lang": "Spanish", "display": "ee-loo-syon", "tts_en": "eeloosyon"},
+    "Despedida": {"lang": "Spanish", "display": "des-peh-dee-dah", "tts_en": "despehdeedah"},
+    "Soledad": {"lang": "Spanish", "display": "so-leh-dahd", "tts_en": "sohlehdahd"},
+    "Empezar de cero": {"lang": "Spanish", "display": "em-peh-sar deh seh-ro", "tts_en": "empehsar deh sehro"},
+
+    # Italian (17)
+    "Dolce far niente": {"lang": "Italian", "display": "dohl-cheh far nyen-teh", "tts_en": "dohlcheh far nee-enteh"},
+    "Sprezzatura": {"lang": "Italian", "display": "spret-sah-too-rah", "tts_en": "spretsahtoorah"},
+    "Ti voglio bene": {"lang": "Italian", "display": "tee vol-yo beh-neh", "tts_en": "tee vohlyo behneh"},
+    "Struggimento": {"lang": "Italian", "display": "stroo-jee-men-to", "tts_en": "stroojeemento"},
+    "Meraviglia": {"lang": "Italian", "display": "meh-rah-veel-yah", "tts_en": "mehrahveelyah"},
+    "Rimpianto": {"lang": "Italian", "display": "reem-pyahn-to", "tts_en": "rim peeahnto"},
+    "Cogli l'attimo": {"lang": "Italian", "display": "kol-yee laht-tee-mo", "tts_en": "kohl yee laht teemo"},
+    "Pazienza": {"lang": "Italian", "display": "pah-tsyen-tsah", "tts_en": "pahtsyentsah"},
+    "Rinascita": {"lang": "Italian", "display": "ree-nah-shee-tah", "tts_en": "ree nahsheetah"},
+    "Smarrimento": {"lang": "Italian", "display": "zmahr-ree-men-to", "tts_en": "smahr reemento"},
+    "Insieme": {"lang": "Italian", "display": "een-syeh-meh", "tts_en": "eensyemeh"},
+    "Fidarsi": {"lang": "Italian", "display": "fee-dar-see", "tts_en": "feedarsee"},
+    "Coraggio": {"lang": "Italian", "display": "ko-rah-jo", "tts_en": "korahjo"},
+    "Disgelo": {"lang": "Italian", "display": "deez-jeh-lo", "tts_en": "deezjehlo"},
+    "Speranza": {"lang": "Italian", "display": "speh-rahn-tsah", "tts_en": "spehrahntsah"},
+    "Incanto": {"lang": "Italian", "display": "een-kahn-to", "tts_en": "eenkahnto"},
+    "Ritrovarsi": {"lang": "Italian", "display": "ree-tro-var-see", "tts_en": "reetrovarsee"},
+
+    # Japanese (17)
+    "木漏れ日": {"lang": "Japanese", "display": "ko-mo-reh-bee", "tts_en": "ko mo reh bee", "tts_native": "こもれび"},
+    "一期一会": {"lang": "Japanese", "display": "ee-chee-go ee-chee-eh", "tts_en": "eecheego eechee eh", "tts_native": "いちごいちえ"},
+    "侘び寂び": {"lang": "Japanese", "display": "wah-bee sah-bee", "tts_en": "wahbee sahbee", "tts_native": "わびさび"},
+    "物の哀れ": {"lang": "Japanese", "display": "mo-no no ah-wah-reh", "tts_en": "mono no ahwahreh", "tts_native": "もののあわれ"},
+    "生き甲斐": {"lang": "Japanese", "display": "ee-kee-guy", "tts_en": "eekee guy", "tts_native": "いきがい"},
+    "懐かしい": {"lang": "Japanese", "display": "nah-tsoo-kah-shee", "tts_en": "nahtsookahshee", "tts_native": "なつかしい"},
+    "七転び八起き": {"lang": "Japanese", "display": "nah-nah ko-ro-bee yah oh-kee", "tts_en": "nahnah korobee yah ohkee", "tts_native": "ななころびやおき"},
+    "切ない": {"lang": "Japanese", "display": "seh-tsoo-nye", "tts_en": "sehtsoo nye", "tts_native": "せつない"},
+    "面影": {"lang": "Japanese", "display": "oh-mo-kah-geh", "tts_en": "oh mokah gay", "tts_native": "おもかげ"},
+    "以心伝心": {"lang": "Japanese", "display": "ee-sheen den-sheen", "tts_en": "eesheen densheen", "tts_native": "いしんでんしん"},
+    "初心": {"lang": "Japanese", "display": "sho-sheen", "tts_en": "shosheen", "tts_native": "しょしん"},
+    "儚い": {"lang": "Japanese", "display": "hah-kah-nye", "tts_en": "hahkah nye", "tts_native": "はかない"},
+    "余韻": {"lang": "Japanese", "display": "yo-een", "tts_en": "yo een", "tts_native": "よいん"},
+    "絆": {"lang": "Japanese", "display": "kee-zoo-nah", "tts_en": "keezoo nah", "tts_native": "きずな"},
+    "見守る": {"lang": "Japanese", "display": "mee-mah-mo-roo", "tts_en": "meemah moroo", "tts_native": "みまもる"},
+    "遠回り": {"lang": "Japanese", "display": "toh-oh-mah-wah-ree", "tts_en": "toh oh mahwahree", "tts_native": "とおまわり"},
+    "有り難う": {"lang": "Japanese", "display": "ah-ree-gah-toh", "tts_en": "ahreegahtoh", "tts_native": "ありがとう"},
+
+    # Portuguese (16)
+    "Saudade": {"lang": "Portuguese", "display": "sow-dah-jee", "tts_en": "sau dahjee"},
+    "Cafuné": {"lang": "Portuguese", "display": "kah-foo-neh", "tts_en": "kahfooneh"},
+    "Desabafar": {"lang": "Portuguese", "display": "deh-zah-bah-far", "tts_en": "dehzahbahfar"},
+    "Aconchego": {"lang": "Portuguese", "display": "ah-kon-sheh-go", "tts_en": "ahkonshehgo"},
+    "Companheiro": {"lang": "Portuguese", "display": "kom-pahn-yay-ro", "tts_en": "kompahnyayro"},
+    "Amor próprio": {"lang": "Portuguese", "display": "ah-mor pro-pree-oh", "tts_en": "ahmor proh pree oh"},
+    "Desenrascanço": {"lang": "Portuguese", "display": "deh-zen-has-kahn-soo", "tts_en": "dehzen hass kahnsoo"},
+    "Mágoa": {"lang": "Portuguese", "display": "mah-gwah", "tts_en": "mahgwah"},
+    "Desassossego": {"lang": "Portuguese", "display": "deh-zah-so-seh-go", "tts_en": "dehzahsosehgo"},
+    "Sossego": {"lang": "Portuguese", "display": "so-seh-go", "tts_en": "sohsehgo"},
+    "Dengo": {"lang": "Portuguese", "display": "den-go", "tts_en": "dengo"},
+    "Fôlego": {"lang": "Portuguese", "display": "foh-leh-go", "tts_en": "fohlehgo"},
+    "Gratidão": {"lang": "Portuguese", "display": "grah-chee-dow", "tts_en": "grahchee dow"},
+    "Perdoar": {"lang": "Portuguese", "display": "pehr-doo-ar", "tts_en": "pehrdoo ar"},
+    "Adeus": {"lang": "Portuguese", "display": "ah-day-oos", "tts_en": "ah dayooss"},
+    "Lembrança": {"lang": "Portuguese", "display": "lem-brahn-sah", "tts_en": "lembrahnsah"},
+
+    # Hindi (16)
+    "इंतज़ार": {"lang": "Hindi", "display": "in-teh-zaar", "tts_en": "intehzaar"},
+    "बिछोह": {"lang": "Hindi", "display": "bi-choh", "tts_en": "beechoh"},
+    "सुकून": {"lang": "Hindi", "display": "su-koon", "tts_en": "sookoon"},
+    "तलाश": {"lang": "Hindi", "display": "tah-laash", "tts_en": "tahlaash"},
+    "हौसला": {"lang": "Hindi", "display": "haw-slah", "tts_en": "hawslah"},
+    "अपनापन": {"lang": "Hindi", "display": "up-nah-pun", "tts_en": "upnahpun"},
+    "सब्र": {"lang": "Hindi", "display": "sub-ruh", "tts_en": "subruh"},
+    "ठहराव": {"lang": "Hindi", "display": "theh-raav", "tts_en": "teh raav"},
+    "फ़िक्र": {"lang": "Hindi", "display": "fi-kr", "tts_en": "fickruh"},
+    "अधूरा": {"lang": "Hindi", "display": "uh-dhoo-rah", "tts_en": "uh doo rah"},
+    "संजोना": {"lang": "Hindi", "display": "sun-jo-nah", "tts_en": "sun joh nah"},
+    "मरहम": {"lang": "Hindi", "display": "mur-hum", "tts_en": "murhum"},
+    "निभाना": {"lang": "Hindi", "display": "ni-bhaa-nah", "tts_en": "neebahnah"},
+    "कशिश": {"lang": "Hindi", "display": "kah-shish", "tts_en": "kahshish"},
+    "तन्हाई": {"lang": "Hindi", "display": "tun-haa-ee", "tts_en": "tunhaa ee"},
+    "उम्मीद": {"lang": "Hindi", "display": "um-meed", "tts_en": "ummeed"},
+}
+_PHONETICS_MAP_LOWER = {k.lower(): v for k, v in PHONETICS_MAP.items()}
+
+
+def _strip_outer_brackets(val):
+    s = (val or "").strip()
+    if (s.startswith("(") and s.endswith(")")) or (s.startswith("[") and s.endswith("]")):
+        return s[1:-1].strip()
+    return s
+
+
+def format_bracket_phonetic(phonetic_str):
+    """Formats English phonetic string cleanly inside parentheses: '(deh-payz-mahn)'."""
+    clean = _strip_outer_brackets(phonetic_str)
+    if not clean:
+        return ""
+    return f"({clean})"
+
+
+def resolve_phonetics_info(word_title=None, payload_obj=None):
+    """
+    Resolves display phonetic (for top-left brackets) and TTS phonetic forms
+    from Sheet payload overrides, built-in 100-title dictionary, or Caption fallback.
+    """
+    w = (word_title if word_title is not None else title or "").strip()
+    p_obj = payload if payload_obj is None else payload_obj
+    entry = PHONETICS_MAP.get(w) or _PHONETICS_MAP_LOWER.get(w.lower()) or {}
+
+    disp_override = _strip_outer_brackets(
+        str(p_obj.get("phonetic") or raw_phonetic or "").strip()
+    )
+    if not disp_override and entry:
+        disp_override = entry.get("display", "")
+
+    # Fallback: extract 'Word (romanized) | Language' from Caption first line if present
+    if not disp_override:
+        cap_text = str(p_obj.get("caption") or caption or "").strip()
+        if cap_text:
+            cap_line1 = cap_text.splitlines()[0]
+            m = re.search(r"\(([^)]+)\)", cap_line1)
+            if m:
+                disp_override = m.group(1).strip()
+
+    tts_override = _strip_outer_brackets(
+        str(p_obj.get("tts_phonetic") or raw_tts_phonetic or "").strip()
+    )
+    if not tts_override:
+        if entry.get("tts_en") and (not p_obj.get("phonetic") or disp_override == entry.get("display")):
+            tts_override = entry["tts_en"]
+        elif disp_override:
+            tts_override = re.sub(r"\s+", " ", disp_override.replace("-", " ")).strip()
+
+    return {
+        "display": disp_override,
+        "tts_en": tts_override,
+        "tts_native": entry.get("tts_native", ""),
+        "lang": entry.get("lang", ""),
+    }
+
+
+def _replace_title_in_text(text, word_title, replacement):
+    if not text or not word_title or not replacement:
+        return text
+    if re.search(r"[^\x00-\x7F]", word_title) and not re.search(r"[A-Za-z]", word_title):
+        return text.replace(word_title, replacement)
+    pattern = re.compile(rf"(?<!\w){re.escape(word_title)}(?!\w)", flags=re.IGNORECASE)
+    return pattern.sub(replacement, text)
+
+
+def build_tts_stanzas(raw_stanzas, engine="kokoro", word_title=None, payload_obj=None):
+    """
+    Produces TTS-ready spoken phrases while leaving visual caption text untouched.
+    - Kokoro ('en-us'): uses English-phonemizer-safe phonetic respelling when TTS_PHONETICS != 'off'.
+    - Gemini: in 'auto' mode uses unambiguous Japanese Kana for Kanji titles; in 'always' uses tts_en.
+    """
+    mode = (TTS_PHONETICS or "auto").strip().lower()
+    w = (word_title if word_title is not None else title or "").strip()
+    info = resolve_phonetics_info(w, payload_obj=payload_obj)
+
+    replacement = ""
+    if mode != "off" and w:
+        if engine == "kokoro":
+            replacement = info["tts_en"]
+        elif engine == "gemini":
+            if mode in ("always", "all"):
+                replacement = info["tts_en"]
+            elif mode == "auto":
+                if info["tts_native"]:
+                    replacement = info["tts_native"]
+                elif re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", w) and info["tts_en"]:
+                    replacement = info["tts_en"]
+
+    out_phrases = []
+    for s in raw_stanzas:
+        spoken = join_stanza_lines_for_tts(s)
+        if replacement and w:
+            spoken = _replace_title_in_text(spoken, w, replacement)
+        spoken = prepare_tts_text(spoken)
+        if spoken:
+            out_phrases.append(spoken)
+    return out_phrases
+
+
+def measure_drawtext_bbox(text, fontfile, fontsize, x_pos=76, y_pos=50):
+    """
+    Measures exact rendered pixel ink bounding box (left, right, top, bottom) of HarfBuzz-shaped
+    FFmpeg drawtext output via a tiny 1-frame grayscale pipe (<60 ms).
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return (x_pos, x_pos + 100, y_pos, y_pos + fontsize)
+    tmp_txt = "_measure_bbox.txt"
+    try:
+        with open(tmp_txt, "w", encoding="utf-8", newline="\n") as f:
+            f.write(clean)
+        canvas_w, canvas_h = 1080, 280
+        font_esc = _ffmpeg_fontfile(fontfile)
+        vf = (
+            f"drawtext=fontfile={font_esc}:textfile={tmp_txt}:expansion=none:"
+            f"text_shaping=1:fontcolor=white:fontsize={int(fontsize)}:"
+            f"x={int(x_pos)}:y={int(y_pos)}"
+        )
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi",
+                "-i", f"color=c=black:s={canvas_w}x{canvas_h}:r=1:d=1",
+                "-vf", vf,
+                "-frames:v", "1",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ],
+            capture_output=True,
+            timeout=12,
+        )
+        expected = canvas_w * canvas_h
+        if proc.returncode == 0 and len(proc.stdout) >= expected:
+            arr = np.frombuffer(proc.stdout[:expected], dtype=np.uint8).reshape((canvas_h, canvas_w))
+            ys, xs = np.nonzero(arr > 24)
+            if len(xs) > 0:
+                return (int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max()))
+    except Exception as e:
+        print(f"Title bbox probe fallback ({e}); estimating width.")
+    est_w = int(round(len(clean) * fontsize * 0.54))
+    return (x_pos, x_pos + est_w, y_pos, y_pos + int(round(fontsize * 0.85)))
+
+
+def prepare_title_header(word_title, phonetic_str, total_duration, caption_style=None):
+    """
+    Builds top-left permanent foreign-word header filters:
+      1. Yellow Title (larger than overlay text, visible 0..end)
+      2. Crisp horizontal underline directly beneath Title ink bottom
+      3. Small English phonetics in brackets directly below the underline
+    """
+    clean_title = (word_title or "").strip()
+    if not clean_title:
+        return []
+
+    active_style = (caption_style or CAPTION_STYLE or "whisprs").strip().lower()
+    overlay_fs = 52 if active_style == "whisprs" else (50 if active_style == "editorial_italic" else 45)
+    min_title_fs = max(overlay_fs + 8, 60)
+    base_title_fs = max(min_title_fs, int(TITLE_FONT_SIZE))
+
+    x_left = 76
+    y_top_anchor = 180
+    max_w = 928  # 1080 - 76 - 76 right safe margin
+
+    title_font = get_font_for_text(clean_title, style=active_style, weight="bold")
+    chosen_fs = base_title_fs
+    probe_y = 50
+    ink_l, ink_r, ink_t, ink_b = x_left, x_left + 200, probe_y, probe_y + chosen_fs
+    for cand_fs in range(base_title_fs, min_title_fs - 1, -4):
+        il, ir, it, ib = measure_drawtext_bbox(clean_title, title_font, cand_fs, x_pos=x_left, y_pos=probe_y)
+        chosen_fs = cand_fs
+        ink_l, ink_r, ink_t, ink_b = il, ir, it, ib
+        if (ir - x_left) <= max_w:
+            break
+
+    # Align visual ink top consistently at y_top_anchor regardless of script ascent
+    draw_y = max(136, y_top_anchor - (ink_t - probe_y))
+    real_bottom = draw_y + (ink_b - probe_y)
+    title_w = max(84, min(max_w, ink_r - ink_l + 6))
+
+    with open("title_word.txt", "w", encoding="utf-8", newline="\n") as tf:
+        tf.write(clean_title)
+
+    title_color = TITLE_COLOR or "#FFD43B"
+    filters = [
+        f"drawtext=fontfile={_ffmpeg_fontfile(title_font)}:"
+        f"textfile=title_word.txt:expansion=none:"
+        f"text_shaping=1:"
+        f"fontcolor={title_color}:"
+        f"fontsize={chosen_fs}:"
+        f"borderw=2.8:bordercolor=black@0.88:"
+        f"shadowcolor=black@0.92:shadowx=0:shadowy=3:"
+        f"x={x_left}:"
+        f"y={draw_y}:"
+        f"enable='gte(t,0)'"
+    ]
+
+    # Crisp underline directly beneath Title
+    line_y = real_bottom + 12
+    line_h = 4
+    filters.append(
+        f"drawbox=x={x_left + 2}:y={line_y + 2}:w={title_w}:h={line_h}:color=black@0.78:t=fill"
+    )
+    filters.append(
+        f"drawbox=x={x_left}:y={line_y}:w={title_w}:h={line_h}:color={title_color}@0.96:t=fill"
+    )
+
+    # Small English phonetics in brackets directly below the underline
+    bracket_phon = format_bracket_phonetic(phonetic_str)
+    if bracket_phon:
+        phon_font = get_font_for_text(bracket_phon, style=active_style, weight="regular")
+        base_phon_fs = max(24, min(int(PHONETIC_FONT_SIZE), overlay_fs - 14))
+        phon_fs = base_phon_fs
+        p_il, p_ir, p_it, _ = x_left, x_left + 180, probe_y, probe_y + phon_fs
+        for cand_pfs in range(base_phon_fs, 21, -2):
+            il, ir, it, ib = measure_drawtext_bbox(bracket_phon, phon_font, cand_pfs, x_pos=x_left, y_pos=probe_y)
+            phon_fs = cand_pfs
+            p_il, p_ir, p_it = il, ir, it
+            if (ir - x_left) <= max_w:
                 break
 
-    clean_t = (title_str or "").strip()
-    pron = DISPLAY_PRONUNCIATION_MAP.get(clean_t, "")
-    if not pron:
-        m = re.search(r'\(([^)]+)\)', first_line)
-        if m:
-            pron = m.group(1).strip()
+        phon_y = (line_y + line_h + 12) - (p_it - probe_y)
+        with open("title_phonetic.txt", "w", encoding="utf-8", newline="\n") as pf:
+            pf.write(bracket_phon)
 
-    if lang_label and pron:
-        return f"[ {lang_label}  •  {pron} ]"
-    elif lang_label:
-        return f"[ {lang_label} ]"
-    return ""
+        filters.append(
+            f"drawtext=fontfile={_ffmpeg_fontfile(phon_font)}:"
+            f"textfile=title_phonetic.txt:expansion=none:"
+            f"text_shaping=1:"
+            f"fontcolor=#FAF8F2@0.94:"
+            f"fontsize={phon_fs}:"
+            f"borderw=1.8:bordercolor=black@0.85:"
+            f"shadowcolor=black@0.90:shadowx=0:shadowy=2:"
+            f"x={x_left}:"
+            f"y={phon_y}:"
+            f"enable='gte(t,0)'"
+        )
+
+    print(
+        f"Top-left header: '{clean_title}' (fs={chosen_fs}, w={title_w}px, y={draw_y}) | "
+        f"underline y={line_y} | phonetic='{bracket_phon or 'none'}'"
+    )
+    return filters
 
 
-def split_body_stanzas(body_text):
-    """Splits overlay_text consistently so spoken stanzas and visual stanzas stay 1-to-1 synced."""
-    cleaned = (body_text or "").replace("\r\n", "\n").replace("\u2028", "\n").replace("\u2029", "\n").strip()
+def wrap_stanza_lines(raw_line, width=28, balance=False, max_lines=None):
+    has_nonlat = bool(re.search(r'[\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff]', raw_line))
+    has_lat = bool(re.search(r'[A-Za-z]', raw_line))
+    if has_nonlat and has_lat:
+        parts = re.split(
+            r'([\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff]+(?:[\s\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff]*[\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff])?[.,!?]*)',
+            raw_line
+        )
+        out_lines = []
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            if re.search(r'[\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff]', p):
+                out_lines.append(p)
+            else:
+                out_lines.extend(textwrap.wrap(p, width=width))
+        return out_lines
+
+    if balance and len(raw_line) > width and len(raw_line) <= 72:
+        max_try = min(max(width + 4, 34), len(raw_line))
+        min_second = max(8, len(raw_line) // 4)
+        for cand_w in range(max(width, len(raw_line) // 2 + 2), max_try + 1):
+            wrapped = textwrap.wrap(raw_line, width=cand_w)
+            if len(wrapped) == 2 and len(wrapped[1]) >= min_second:
+                return wrapped
+
+    wrapped = textwrap.wrap(raw_line, width=width)
+    if max_lines == 2 and len(wrapped) > 2:
+        for wider in range(width + 2, 38, 2):
+            cand = textwrap.wrap(raw_line, width=wider)
+            if len(cand) <= 2:
+                return cand
+        words = raw_line.split()
+        if len(words) >= 2:
+            mid = len(raw_line) // 2
+            best_split = min(
+                range(1, len(words)),
+                key=lambda k: abs(len(" ".join(words[:k])) - mid),
+            )
+            return [" ".join(words[:best_split]), " ".join(words[best_split:])]
+    return wrapped
+
+
+def split_stanza_subbeats(stanza, max_chars=48):
+    """
+    Splits a longer stanza (>max_chars) cleanly along a natural comma/semicolon pause
+    (or balanced middle boundary) into 2 visual caption beats so large bold text stays <=2 lines.
+    Returns list of (subtext, char_share_fraction).
+    """
+    clean = re.sub(r'\s+', ' ', (stanza or "").replace("\n", " ")).strip()
+    if not clean or len(clean) <= max_chars:
+        return [(stanza, 1.0)]
+
+    n = len(clean)
+    target = n * 0.50
+    candidates = []
+    for m in re.finditer(r'[,;:]\s+', clean):
+        idx = m.end()
+        frac = idx / float(n)
+        if 0.25 <= frac <= 0.78:
+            candidates.append((abs(idx - target), idx))
+    if candidates:
+        split_at = min(candidates)[1]
+    else:
+        space_cands = [
+            (abs(m.start() - target), m.end())
+            for m in re.finditer(r'\s+', clean)
+            if 0.32 <= (m.start() / float(n)) <= 0.70
+        ]
+        if not space_cands:
+            return [(stanza, 1.0)]
+        split_at = min(space_cands)[1]
+
+    left = clean[:split_at].strip()
+    right = clean[split_at:].strip()
+    if len(left) < 10 or len(right) < 10:
+        return [(stanza, 1.0)]
+
+    total = max(len(left) + len(right), 1)
+    return [(left, len(left) / float(total)), (right, len(right) / float(total))]
+
+
+def write_center_scrim_png(out_path="center_scrim.png", w=360, h=640):
+    """
+    Generates a soft contrast scrim PNG:
+    - Elliptical scrim behind the y=59% centered captions (peak ~35% charcoal)
+    - Subtle top-left scrim behind the foreign title/underline/phonetics (peak ~26% charcoal)
+    """
+    cy = 0.59 * h
+    cx = 0.50 * w
+    sy = 0.21 * h
+    sx = 0.62 * w
+
+    ty = 0.145 * h
+    tx = 0.30 * w
+    tsy = 0.085 * h
+    tsx = 0.44 * w
+
+    rows = []
+    for y in range(h):
+        dy = (y - cy) / sy
+        vy = math.exp(-0.5 * dy * dy)
+        dty = (y - ty) / tsy
+        vty = math.exp(-0.5 * dty * dty)
+        row = bytearray([0])
+        for x in range(w):
+            dx = (x - cx) / sx
+            v_center = 88.0 * vy * math.exp(-0.5 * dx * dx)
+            dtx = (x - tx) / tsx
+            v_top = 68.0 * vty * math.exp(-0.5 * dtx * dtx)
+            a = max(0, min(255, int(round(max(v_center, v_top)))))
+            row.extend((6, 7, 10, a))
+        rows.append(bytes(row))
+
+    def _chunk(tag, data):
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+        + _chunk(b"IEND", b"")
+    )
+    with open(out_path, "wb") as f:
+        f.write(png)
+    return out_path
+
+
+def strip_audio_tags(text):
+    cleaned = PARALINGUISTIC_TAG_RE.sub("", text)
+    return re.sub(r'[ \t]{2,}', ' ', cleaned).strip()
+
+
+def split_stanzas(body_text):
+    cleaned = (
+        (body_text or "")
+        .replace("\r\n", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+        .strip()
+    )
+
     if not cleaned:
-        cleaned = "Peace comes from within.\nDo not seek it without."
+        return [
+            "Peace comes from within.",
+            "Do not seek it without."
+        ]
 
-    raw_lines = [l.strip() for l in cleaned.split("\n") if l.strip()]
-    if len(raw_lines) == 1 and ". " in cleaned:
-        return [s.strip() for s in re.split(r'(?<=[.!?])\s+', cleaned) if s.strip()]
-    return [s.strip() for s in re.split(r'\n\s*\n', cleaned) if s.strip()]
+    blocks = [
+        s.strip()
+        for s in re.split(r'\n\s*\n', cleaned)
+        if s.strip()
+    ]
+    if len(blocks) > 1:
+        return blocks
+
+    raw_lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+    if len(raw_lines) == 1:
+        if re.search(r'[.!?]\s+', cleaned):
+            return [
+                s.strip()
+                for s in re.split(r'(?<=[.!?])\s+', cleaned)
+                if s.strip()
+            ]
+        return raw_lines
+
+    # Single block with multiple newline-separated lines: split per line if lines are distinct sentences
+    ended_sentences = sum(1 for ln in raw_lines if re.search(r'[.!?]["\')\]]?$', ln))
+    if ended_sentences >= 2:
+        return raw_lines
+
+    return blocks
 
 
-def prepare_poetic_lines(title_text, body_text, caption_text, sentence_start_times=None):
-    """
-    UPGRADES 1, 2 & 4 + 0.6s Fast-Hook Layout:
-      1) Yellow Title (#FFD700, fontsize=58) locked at 100% opacity on Frame 0 (t=0.00s) for IG/FB Grid Cover
-      2) Editorial Sub-Header '[ Language • Pronunciation ]' (#E6C687, fontsize=32) locked at 100% opacity on Frame 0 (t=0.00s)
-      3) Overlay_Text stanzas (#f5f5f3, fontsize=45) fade in line-by-line synced to each spoken sentence (starting at t=0.60s)
-    """
-    items = []
-    current_y = 0
-    file_idx = 0
+def join_stanza_lines_for_tts(stanza):
+    """Preserves gentle clause breathing pauses across intra-stanza line breaks."""
+    lines = [ln.strip() for ln in (stanza or "").split("\n") if ln.strip()]
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return lines[0]
 
-    # --- 1. YELLOW TITLE BLOCK (UPGRADE 4: 100% visible at t=0.00s for IG/FB Thumbnail Cover) ---
-    clean_title = (title_text or "").strip()
-    if clean_title:
-        title_wrapped = textwrap.wrap(clean_title, width=22) or [clean_title]
-        title_line_height = 70
-
-        for t_line in title_wrapped:
-            fname = f"quote_line_{file_idx}.txt"
-            with open(fname, "w", encoding="utf-8", newline="\n") as f:
-                f.write(t_line)
-            items.append({
-                "fname": fname,
-                "rel_y": current_y,
-                "fontsize": 58,
-                "fontcolor": "#FFD700",
-                "fontfile": get_font_for_text(t_line),
-                "start_t": 0.00,
-                "instant_header": True
-            })
-            current_y += title_line_height
-            file_idx += 1
-
-        # --- 2. EDITORIAL SUB-HEADER '[ Language  •  Pronunciation ]' (UPGRADE 4: 100% visible at t=0.00s) ---
-        subtitle_str = build_editorial_subtitle(title_text, body_text, caption_text)
-        if subtitle_str:
-            fname = f"quote_line_{file_idx}.txt"
-            with open(fname, "w", encoding="utf-8", newline="\n") as f:
-                f.write(subtitle_str)
-            items.append({
-                "fname": fname,
-                "rel_y": current_y + 4,
-                "fontsize": 32,
-                "fontcolor": "#E6C687",   # Soft Champagne Gold
-                "fontfile": get_font_for_text(subtitle_str),
-                "start_t": 0.00,
-                "instant_header": True
-            })
-            current_y += 44 + 42          # Subtitle height (44px) + gap before body text (42px)
-            file_idx += 1
+    joined = []
+    for idx, ln in enumerate(lines):
+        if idx < len(lines) - 1:
+            if re.search(r'[,.;:!?…—–]$', ln) or ln.endswith("..."):
+                joined.append(ln)
+            elif len(ln) >= 18:
+                joined.append(ln + "...")
+            else:
+                joined.append(ln + ",")
         else:
-            current_y += 50
+            joined.append(ln)
+    return " ".join(joined)
 
-    # --- 3. OVERLAY_TEXT BLOCK (Each stanza synced to its voiceover sentence timestamp) ---
-    stanzas = split_body_stanzas(body_text)
 
-    line_height = 58
-    stanza_gap = 34
+def compute_scene_windows(sentence_start_times, sentence_end_times, total_duration):
+    """
+    Computes continuous [clip_start, clip_end] windows for each spoken stanza/line.
+    Scene 0 begins at t=0.00; subsequent cuts trigger ~0.12s before each next line's voice onset.
+    """
+    n = len(sentence_start_times)
+    if n == 0:
+        return [(0.0, max(1.0, round(total_duration, 3)))]
+
+    cuts = [0.0]
+    for idx in range(1, n):
+        next_start = float(sentence_start_times[idx])
+        prev_end = (
+            float(sentence_end_times[idx - 1])
+            if sentence_end_times and idx - 1 < len(sentence_end_times)
+            else max(cuts[-1] + 0.5, next_start - 0.15)
+        )
+        cut_t = max(prev_end + 0.04, next_start - 0.12)
+        cut_t = min(cut_t, next_start - 0.02 if next_start > cuts[-1] + 0.30 else next_start)
+        cut_t = max(cuts[-1] + 0.45, cut_t)
+        cuts.append(round(cut_t, 3))
+
+    end_limit = max(float(total_duration), cuts[-1] + 0.80)
+    windows = []
+    for idx in range(n):
+        t0 = cuts[idx]
+        t1 = cuts[idx + 1] if idx + 1 < n else round(end_limit, 3)
+        windows.append((t0, max(t0 + 0.40, t1)))
+    return windows
+
+
+def prepare_poetic_lines(
+    text,
+    sentence_start_times=None,
+    scene_windows=None,
+    total_duration=None,
+    caption_style=None,
+    stanza_splits=None,
+):
+    """
+    Prepares FFmpeg drawtext metadata per wrapped line.
+    - 'whisprs' / 'editorial_italic' (default): centered active-stanza captions that
+      swap cleanly in sync with each per-line scene cut (only current stanza shown).
+    - 'legacy_stacked': preserves original top-left cumulative stacked poetry mode.
+    """
+    active_style = (caption_style or CAPTION_STYLE or "whisprs").strip().lower()
+    stanzas = [strip_audio_tags(s) for s in split_stanzas(text)]
+
+    if active_style == "legacy_stacked":
+        line_height = 60
+        stanza_gap = 40
+        current_y = 0
+        line_items = []
+        file_idx = 0
+
+        for s_idx, stanza in enumerate(stanzas):
+            if sentence_start_times and s_idx < len(sentence_start_times):
+                stanza_base_t = sentence_start_times[s_idx]
+            elif sentence_start_times:
+                stanza_base_t = (
+                    sentence_start_times[-1]
+                    + ((s_idx - len(sentence_start_times) + 1) * 3.0)
+                )
+            else:
+                stanza_base_t = VO_START_DELAY + (s_idx * 3.0)
+
+            sublines = [sl.strip() for sl in stanza.split("\n") if sl.strip()]
+            for sub_idx, subline in enumerate(sublines):
+                wrapped = wrap_stanza_lines(subline, width=28)
+                subline_offset = sub_idx * 0.45
+                for w_idx, w_line in enumerate(wrapped):
+                    fname = f"quote_line_{file_idx}.txt"
+                    with open(fname, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(w_line.strip())
+
+                    is_opening_hook = (s_idx == 0)
+                    line_items.append({
+                        "fname": fname,
+                        "rel_y": current_y,
+                        "block_h": line_height,
+                        "align": "left",
+                        "fontfile": get_font_for_text(w_line, style=active_style),
+                        "fontsize": 45,
+                        "start_t": (
+                            0.00
+                            if is_opening_hook
+                            else round(stanza_base_t + subline_offset + (w_idx * 0.24), 2)
+                        ),
+                        "end_t": None,
+                        "instant_hook": is_opening_hook,
+                    })
+                    current_y += line_height
+                    file_idx += 1
+
+            if s_idx < len(stanzas) - 1:
+                current_y += stanza_gap
+
+        total_height = max(line_height, current_y - line_height)
+        return line_items, total_height
+
+    # Active bold centered stanza mode ("whisprs" or "editorial_italic") — large bold <=2 lines per beat
+    line_height = 66
+    line_items = []
+    file_idx = 0
+    wrap_width = 30 if active_style == "whisprs" else 31
+    fontsize = 52 if active_style == "whisprs" else 50
+    default_end = float(total_duration) if total_duration else 24.0
 
     for s_idx, stanza in enumerate(stanzas):
-        if sentence_start_times and s_idx < len(sentence_start_times):
-            stanza_base_t = sentence_start_times[s_idx]
-        elif sentence_start_times:
-            stanza_base_t = sentence_start_times[-1] + ((s_idx - len(sentence_start_times) + 1) * 3.0)
+        if scene_windows and s_idx < len(scene_windows):
+            disp_start, disp_end = scene_windows[s_idx]
         else:
-            stanza_base_t = VO_START_DELAY + (s_idx * 3.2)
+            disp_start = (
+                float(sentence_start_times[s_idx])
+                if sentence_start_times and s_idx < len(sentence_start_times)
+                else VO_START_DELAY + (s_idx * 3.0)
+            )
+            disp_end = (
+                float(sentence_start_times[s_idx + 1]) - 0.10
+                if sentence_start_times and s_idx + 1 < len(sentence_start_times)
+                else default_end
+            )
+            if s_idx == 0:
+                disp_start = 0.00
 
-        line_in_stanza = 0
-        for raw_line in stanza.split("\n"):
-            raw_line = raw_line.strip()
-            if not raw_line:
+        beats = split_stanza_subbeats(stanza, max_chars=48)
+        beat_windows = []
+        if len(beats) == 2 and disp_end - disp_start >= 1.3:
+            speech_start = (
+                float(sentence_start_times[s_idx])
+                if sentence_start_times and s_idx < len(sentence_start_times)
+                else disp_start
+            )
+            custom_offset = (
+                stanza_splits[s_idx]
+                if stanza_splits and s_idx < len(stanza_splits) and stanza_splits[s_idx]
+                else None
+            )
+            if custom_offset:
+                mid_t = speech_start + float(custom_offset)
+            else:
+                mid_t = disp_start + (disp_end - disp_start) * beats[0][1]
+            mid_t = max(disp_start + 0.55, min(disp_end - 0.55, mid_t))
+            beat1_end = max(disp_start + 0.45, mid_t - 0.04)
+            beat_windows = [
+                (beats[0][0], disp_start, beat1_end, (s_idx == 0), False),
+                (beats[1][0], mid_t, disp_end, False, s_idx == len(stanzas) - 1),
+            ]
+        else:
+            joined = " ".join(b[0] for b in beats) if len(beats) > 1 else stanza
+            beat_windows = [
+                (joined, disp_start, disp_end, (s_idx == 0), s_idx == len(stanzas) - 1)
+            ]
+
+        for b_text, b_start, b_end, is_hook, is_final in beat_windows:
+            wrapped_all = []
+            for subline in [sl.strip() for sl in b_text.split("\n") if sl.strip()]:
+                wrapped_all.extend(
+                    wrap_stanza_lines(subline, width=wrap_width, balance=True, max_lines=2)
+                )
+            if len(wrapped_all) > 2:
+                wrapped_all = wrap_stanza_lines(
+                    " ".join(wrapped_all), width=wrap_width + 4, balance=True, max_lines=2
+                )
+            if not wrapped_all:
                 continue
-            wrapped = textwrap.wrap(raw_line, width=30)
-            for w_line in wrapped:
+
+            longest_line = max(len(ln.strip()) for ln in wrapped_all)
+            beat_fs = (
+                fontsize
+                if longest_line <= 34
+                else max(38, int(round(fontsize * 34.0 / float(longest_line))))
+            )
+            beat_lh = int(round(beat_fs * 1.27))
+            block_h = len(wrapped_all) * beat_lh
+            for w_idx, w_line in enumerate(wrapped_all):
                 fname = f"quote_line_{file_idx}.txt"
                 with open(fname, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(w_line)
-                items.append({
+                    f.write(w_line.strip())
+
+                line_items.append({
                     "fname": fname,
-                    "rel_y": current_y,
-                    "fontsize": 45,
-                    "fontcolor": "#f5f5f3",
-                    "fontfile": get_font_for_text(w_line),
-                    "start_t": round(stanza_base_t + (line_in_stanza * 0.28), 2),
-                    "instant_header": False
+                    "rel_y": w_idx * beat_lh,
+                    "block_h": block_h,
+                    "align": "center",
+                    "fontfile": get_font_for_text(w_line, style=active_style),
+                    "fontsize": beat_fs,
+                    "start_t": round(max(0.0, b_start), 3),
+                    "end_t": round(max(b_start + 0.40, b_end), 3),
+                    "instant_hook": is_hook,
+                    "is_final_stanza": is_final,
                 })
-                current_y += line_height
                 file_idx += 1
-                line_in_stanza += 1
 
-        if s_idx < len(stanzas) - 1:
-            current_y += stanza_gap
+    return line_items, line_height
 
-    total_height = max(current_y - line_height, 60)
-    return items, total_height
 
+# ============================================================================
+# 10. AUDIO UTILITIES & SPOTIFY PEDALBOARD MASTERING
+# ============================================================================
 
 def get_duration(filename):
     try:
-        out = subprocess.check_output([
+        cmd = [
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", filename
-        ], text=True).strip()
-        return float(out)
+        ]
+        return float(subprocess.check_output(cmd).decode().strip())
     except Exception:
         return 10.0
+
+
+def detect_music_active_start(audio_path, max_scan_sec=8.0, noise_db=-42.0):
+    """Detects leading silence at file start so ambient music fades in immediately."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-i", audio_path,
+                "-t", f"{float(max_scan_sec):.1f}",
+                "-af", f"silencedetect=noise={float(noise_db):.0f}dB:d=0.10",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        starts = []
+        for ln in (proc.stderr or "").splitlines():
+            if "silence_start:" in ln:
+                val = float(ln.split("silence_start:")[-1].strip().split()[0])
+                starts.append(val)
+            elif "silence_end:" in ln and starts and starts[-1] <= 0.15:
+                end_val = float(ln.split("silence_end:")[-1].split("|")[0].strip())
+                return max(0.0, min(end_val, 6.0))
+    except Exception:
+        pass
+    return 0.0
 
 
 def apply_edge_fade(samples, sr=24000, fade_ms=25):
@@ -620,492 +1314,1166 @@ def apply_edge_fade(samples, sr=24000, fade_ms=25):
     return audio
 
 
-def find_reference_file():
-    candidates = []
-    if VOICE_REFERENCE_FILE:
-        candidates.append(VOICE_REFERENCE_FILE)
-    candidates.extend(REFERENCE_CANDIDATES)
-    for candidate in candidates:
-        if os.path.isfile(candidate) and os.path.getsize(candidate) > 5000:
-            return candidate
-    return None
+MASTER_EQ_PROFILES = {
+    # Nicole + Adam Midnight Studio Rack: 76 Hz HP, +2.4@150, -2.6@320, -2.4@2900, -3.2@6200, -20.5/2:1/+1.6, de-ess 0.42, -16 LUFS
+    "nicole_adam_midnight": dict(
+        hp=76.0, ls_f=150.0, ls_g=2.4, mid_f=320.0, mid_g=-2.6, mid_q=1.1,
+        pres_f=2900.0, pres_g=-2.4, pres_q=0.9, hs_f=6200.0, hs_g=-3.2,
+        thr=-20.5, ratio=2.0, att=12.0, rel=200.0, gain=1.6, comp_thr=0.095, makeup=1.20,
+        deess_i=0.42, room_wet=0.0, room_size=0.15, limiter_db=-1.5, lufs=-16.0, lra=6.0,
+    ),
+    "none": dict(
+        hp=20.0, ls_f=140.0, ls_g=0.0, mid_f=300.0, mid_g=0.0, mid_q=1.0,
+        pres_f=2800.0, pres_g=0.0, pres_q=0.9, hs_f=8000.0, hs_g=0.0,
+        thr=-20.0, ratio=1.0, att=15.0, rel=200.0, gain=0.0, comp_thr=0.1, makeup=1.0,
+        deess_i=0.0, room_wet=0.0, room_size=0.15, limiter_db=-1.0, lufs=0.0, lra=7.0,
+    ),
+}
 
 
-def prepare_reference_voice_clip():
+def build_effective_master_cfg(preset="nicole_adam_midnight"):
+    """Builds the mastering profile dict with optional payload['mastering'] overrides."""
+    cfg = dict(MASTER_EQ_PROFILES.get((preset or "nicole_adam_midnight").strip().lower(), MASTER_EQ_PROFILES["nicole_adam_midnight"]))
+    if _master_payload.get("custom_mastering", False) or _master_payload:
+        for key in (
+            "hp", "ls_f", "ls_g", "mid_f", "mid_g", "mid_q",
+            "pres_f", "pres_g", "pres_q", "hs_f", "hs_g",
+            "thr", "ratio", "att", "rel", "gain", "deess_i",
+            "room_wet", "room_size", "limiter_db", "lufs", "lra",
+        ):
+            if key in _master_payload and _master_payload[key] not in (None, ""):
+                cfg[key] = float(_master_payload[key])
+    return cfg
+
+
+def trim_and_fade_waveform(samples, sr, trim_start_sec=0.0, trim_end_sec=0.0, fade_in_ms=0.0, fade_out_ms=0.0):
+    """Slices float audio by start/end seconds and applies optional linear fade-in/out."""
+    audio = np.asarray(samples, dtype=np.float32)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    total_len = len(audio)
+    if total_len == 0:
+        return audio
+
+    start_idx = max(0, min(total_len - 1, int(round(max(0.0, trim_start_sec) * sr))))
+    end_idx = total_len if trim_end_sec <= 0 else min(total_len, int(round(trim_end_sec * sr)))
+    if end_idx <= start_idx:
+        end_idx = total_len
+        start_idx = 0
+
+    sliced = audio[start_idx:end_idx].copy()
+    if fade_in_ms > 0 and len(sliced) > 4:
+        n = min(int(sr * fade_in_ms / 1000.0), len(sliced) // 2)
+        if n > 1:
+            sliced[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
+    if fade_out_ms > 0 and len(sliced) > 4:
+        n = min(int(sr * fade_out_ms / 1000.0), len(sliced) // 2)
+        if n > 1:
+            sliced[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
+    return sliced
+
+
+def apply_pedalboard_mastering(in_wav, out_wav, preset="nicole_adam_midnight", room_amount=0.0, cfg_override=None):
     """
-    Prepares the uploaded reference recording completely unprocessed
-    (no silence removal, EQ, compression, or de-essing) as 24 kHz mono WAV.
+    Runs Spotify Pedalboard C++ studio DSP at 48 kHz from MASTER_EQ_PROFILES.
+    Returns True if processed cleanly, False if Pedalboard is unavailable (triggers FFmpeg fallback).
     """
-    found = find_reference_file()
-    out = "voice_ref_24k.wav"
+    try:
+        from pedalboard import (
+            Pedalboard,
+            HighpassFilter,
+            LowShelfFilter,
+            PeakFilter,
+            HighShelfFilter,
+            Compressor,
+            Gain,
+            Reverb,
+            Limiter,
+        )
+    except Exception as e:
+        print(f"Spotify Pedalboard not installed ({e}); using FFmpeg mastering chain.")
+        return False
 
-    if found:
-        print(f"Using voice reference: {found}")
-        try:
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", found,
-                    "-vn", "-t", "20", "-af", "anull",
-                    "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
-                    out
-                ],
-                check=True,
-                capture_output=True
+    try:
+        audio, sr = sf.read(in_wav, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+
+        cfg = dict(cfg_override) if cfg_override is not None else build_effective_master_cfg(preset)
+        plugins = []
+        if float(cfg.get("hp", 20.0)) > 20.0:
+            plugins.append(HighpassFilter(cutoff_frequency_hz=float(cfg["hp"])))
+        if abs(float(cfg.get("ls_g", 0.0))) > 0.01:
+            plugins.append(LowShelfFilter(cutoff_frequency_hz=float(cfg["ls_f"]), gain_db=float(cfg["ls_g"]), q=0.707))
+        if abs(float(cfg.get("mid_g", 0.0))) > 0.01:
+            plugins.append(PeakFilter(cutoff_frequency_hz=float(cfg["mid_f"]), gain_db=float(cfg["mid_g"]), q=float(cfg.get("mid_q", 1.1))))
+        if abs(float(cfg.get("pres_g", 0.0))) > 0.01:
+            plugins.append(PeakFilter(cutoff_frequency_hz=float(cfg["pres_f"]), gain_db=float(cfg["pres_g"]), q=float(cfg.get("pres_q", 0.9))))
+        if abs(float(cfg.get("hs_g", 0.0))) > 0.01:
+            plugins.append(HighShelfFilter(cutoff_frequency_hz=float(cfg["hs_f"]), gain_db=float(cfg["hs_g"]), q=0.707))
+        if float(cfg.get("ratio", 1.0)) > 1.01:
+            plugins.append(
+                Compressor(
+                    threshold_db=float(cfg["thr"]),
+                    ratio=float(cfg["ratio"]),
+                    attack_ms=float(cfg["att"]),
+                    release_ms=float(cfg["rel"]),
+                )
             )
-            dur = get_duration(out)
-            if os.path.exists(out) and os.path.getsize(out) > 5000 and dur > 5.5:
-                print(f"Reference ready: {out} ({dur:.2f}s)")
-                return out
-        except Exception as e:
-            print(f"Reference preparation failed: {e}")
+        if abs(float(cfg.get("gain", 0.0))) > 0.01:
+            plugins.append(Gain(gain_db=float(cfg["gain"])))
 
-        raise RuntimeError(
-            "Voice reference could not be prepared or is too short (<5.5s). "
-            "Please check the reference MP3 file."
-        )
+        eff_room = max(0.0, min(0.6, float(room_amount if room_amount > 0 else cfg.get("room_wet", 0.0))))
+        if eff_room > 0.005:
+            plugins.append(
+                Reverb(
+                    room_size=float(cfg.get("room_size", VOICE_ROOM_SIZE)),
+                    damping=0.85,
+                    wet_level=eff_room,
+                    dry_level=1.0 - eff_room,
+                    width=0.5,
+                )
+            )
 
-    if not ALLOW_VOICE_FALLBACK:
-        raise FileNotFoundError(
-            "No voice reference found. Upload 'voice_ref - Copy (3).mp3' "
-            "or rename it to 'voice_ref.mp3' in the repository root."
-        )
+        limiter_db = float(cfg.get("limiter_db", -1.5))
+        if limiter_db < 0.0:
+            plugins.append(Limiter(threshold_db=limiter_db, release_ms=100.0))
 
-    try:
-        import edge_tts
-        is_female = ("female" in DEFAULT_VOICE_GENDER)
-        seed_voice = "en-US-AvaMultilingualNeural" if is_female else "en-GB-RyanNeural"
-        seed_text = (
-            "Sometimes the quietest moments in life carry the deepest meaning. "
-            "Take a slow breath, let the noise fade away, and listen closely to "
-            "what your heart has been trying to tell you."
-        )
-        print(f"Creating temporary reference using {seed_voice}")
-        communicate = edge_tts.Communicate(seed_text, voice=seed_voice, rate="-8%", pitch="-2Hz")
-        asyncio.run(communicate.save("seed_ref.mp3"))
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", "seed_ref.mp3", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", out],
-            check=True
-        )
-        if os.path.exists(out) and os.path.getsize(out) > 5000:
-            return out
+        processed = Pedalboard(plugins)(audio, sr) if plugins else audio
+        sf.write(out_wav, np.asarray(processed, dtype=np.float32), sr, subtype="FLOAT")
+        print(f"Applied Spotify Pedalboard mastering (preset='{preset}', sr={sr} Hz).")
+        return True
     except Exception as e:
-        print(f"Automatic reference creation failed: {e}")
-
-    return None
-
-
-def _unit(v):
-    v = np.asarray(v, dtype=np.float32).reshape(-1)
-    n = float(np.linalg.norm(v))
-    return v / n if n > 0 else v
+        print(f"Spotify Pedalboard processing skipped ({e}); falling back to FFmpeg chain.")
+        return False
 
 
-def load_reference_embedding(tts_model, ref_clip):
-    try:
-        import librosa
-        ref16, _ = librosa.load(ref_clip, sr=16000)
-        emb = tts_model.ve.embeds_from_wavs([ref16], sample_rate=16000, as_spk=True)
-        return _unit(emb)
-    except Exception as e:
-        print(f"Reference embedding skipped: {e}")
+# ============================================================================
+# 11. SPEECH PACING & TEXT HELPERS
+# ============================================================================
+
+
+def find_clause_split_offset(wav_np, sr, target_ratio=0.50):
+    """
+    Finds the quietest RMS energy valley (breath/comma pause) near `target_ratio`
+    inside a spoken stanza clip so two-beat captions flip smoothly on natural phrasing.
+    """
+    audio = np.asarray(wav_np, dtype=np.float32)
+    dur = len(audio) / float(sr)
+    if dur < 1.3 or len(audio) < int(sr * 0.8):
+        return None
+    win = max(64, int(sr * 0.025))
+    hop = max(32, int(sr * 0.010))
+    if len(audio) <= win + hop:
         return None
 
-
-def voice_similarity(tts_model, ref_emb, wav_np, sr):
-    if ref_emb is None:
-        return None
-    try:
-        import librosa
-        w16 = (
-            librosa.resample(wav_np.astype(np.float32), orig_sr=sr, target_sr=16000)
-            if sr != 16000 else wav_np.astype(np.float32)
-        )
-        emb = tts_model.ve.embeds_from_wavs([w16], sample_rate=16000, as_spk=True)
-        return float(np.dot(ref_emb, _unit(emb)))
-    except Exception as e:
-        print(f"Similarity calculation skipped: {e}")
+    low_t = max(0.28, target_ratio - 0.17) * dur
+    high_t = min(0.76, target_ratio + 0.17) * dur
+    start_idx = max(0, int(low_t * sr))
+    end_idx = min(len(audio) - win, int(high_t * sr))
+    if end_idx <= start_idx + hop:
         return None
 
-
-MATCH_BAND_CENTERS = [125, 250, 500, 1000, 2000, 4000, 8000]
-
-
-def _speech_band_levels(path):
-    y, sr = sf.read(path, dtype="float32")
-    if y.ndim > 1:
-        y = y.mean(axis=1)
-    n_fft, hop = 2048, 512
-    if len(y) < n_fft * 4:
-        return None
-    win = np.hanning(n_fft).astype(np.float32)
-    frames = np.lib.stride_tricks.sliding_window_view(y, n_fft)[::hop] * win
-    power = np.abs(np.fft.rfft(frames, axis=1)) ** 2
-    frame_energy = power.sum(axis=1)
-    peak = float(frame_energy.max())
-    if peak <= 0:
-        return None
-    keep = frame_energy > peak * 10 ** (-3.5)
-    if int(keep.sum()) < 10:
-        return None
-    ltas = power[keep].mean(axis=0)
-    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
-    levels = {}
-    for fc in MATCH_BAND_CENTERS:
-        lo, hi = fc / (2 ** 0.5), fc * (2 ** 0.5)
-        if hi > (sr / 2) * 0.95:
-            continue
-        sel = (freqs >= lo) & (freqs < hi)
-        if sel.any():
-            levels[fc] = 10.0 * np.log10(float(ltas[sel].mean()) + 1e-12)
-    return levels
+    best_pos = None
+    best_rms = float("inf")
+    for idx in range(start_idx, end_idx, hop):
+        seg = audio[idx: idx + win]
+        rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        if rms < best_rms:
+            best_rms = rms
+            best_pos = idx + win // 2
+    return round(best_pos / float(sr), 3) if best_pos is not None else None
 
 
-def build_spectral_match_filter(ref_path, gen_path):
-    if SPECTRAL_MATCH_STRENGTH <= 0:
-        return ""
-    try:
-        ref = _speech_band_levels(ref_path)
-        gen = _speech_band_levels(gen_path)
-        if not ref or not gen:
-            return ""
-        common = [f for f in MATCH_BAND_CENTERS if f in ref and f in gen]
-        if len(common) < 4:
-            return ""
-        raw_diffs = {f: ref[f] - gen[f] for f in common}
-        offset = float(np.median(list(raw_diffs.values())))
-        filters = []
-        for f in common:
-            diff = raw_diffs[f] - offset
-            gain = float(np.clip(diff * SPECTRAL_MATCH_STRENGTH, -SPECTRAL_MATCH_MAX_DB, SPECTRAL_MATCH_MAX_DB))
-            print(f"Tone match {f} Hz: {gain:+.2f} dB")
-            if abs(gain) >= 0.4:
-                filters.append(f"equalizer=f={f}:width_type=o:w=0.7:g={gain:.2f}")
-        return ",".join(filters)
-    except Exception as e:
-        print(f"Spectral matching skipped: {e}")
-        return ""
-
-
-def median_pitch_hz(path):
-    try:
-        import librosa
-        y, sr = librosa.load(path, sr=16000)
-        f0, _, _ = librosa.pyin(y, fmin=50, fmax=350, sr=sr)
-        f0 = f0[~np.isnan(f0)]
-        return float(np.median(f0)) if len(f0) else None
-    except Exception:
-        return None
-
-
-def pitch_variation(wav, sr):
-    try:
-        import librosa
-        w = (
-            librosa.resample(wav.astype(np.float32), orig_sr=sr, target_sr=16000)
-            if sr != 16000 else wav.astype(np.float32)
-        )
-        f0 = librosa.yin(w, fmin=60, fmax=300, sr=16000, frame_length=1024)
-        rms = librosa.feature.rms(y=w, frame_length=1024, hop_length=256)[0]
-        n = min(len(f0), len(rms))
-        f0, rms = f0[:n], rms[:n]
-        if not n:
-            return 0.0
-        ok = (rms > 0.1 * rms.max()) & (f0 > 62) & (f0 < 295)
-        if int(ok.sum()) < 20:
-            return 0.0
-        lf = np.log(f0[ok])
-        return float(np.percentile(lf, 95) - np.percentile(lf, 5))
-    except Exception:
-        return 0.0
-
-
-def slow_down(samples, sr, speed):
-    """Slows down audio without changing pitch using rubberband (transients=crisp) with atempo fallback."""
-    if speed >= 0.995:
+def adjust_speed(samples, sr, speed):
+    """
+    Adjusts speech tempo (0.60x to 1.50x) without changing pitch.
+    Uses rubberband quality mode with crisp transients, with atempo fallback.
+    """
+    if abs(speed - 1.0) < 0.005:
         return samples
+
     try:
-        sf.write("_slow_in.wav", samples.astype(np.float32), sr)
+        sf.write("_speed_in.wav", samples.astype(np.float32), sr)
         filters = [
+            f"rubberband=tempo={speed:.3f}:formant=preserved:pitchq=quality:transients=crisp:window=short",
             f"rubberband=tempo={speed:.3f}:formant=preserved:transients=crisp",
             f"atempo={speed:.3f}"
         ]
         for af in filters:
             try:
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", "_slow_in.wav", "-af", af, "_slow_out.wav"],
+                    [
+                        "ffmpeg", "-y", "-i", "_speed_in.wav",
+                        "-af", af, "-ar", str(sr), "-ac", "1",
+                        "_speed_out.wav"
+                    ],
                     check=True,
                     capture_output=True
                 )
-                out, _ = sf.read("_slow_out.wav", dtype="float32")
+                out, _ = sf.read("_speed_out.wav", dtype="float32")
                 if out.ndim > 1:
                     out = out.mean(axis=1)
                 return out
             except Exception as e:
-                print(f"Speed filter skipped: {e}")
+                print(f"Speed filter skipped ({af}): {e}")
     except Exception as e:
         print(f"Speed adjustment skipped: {e}")
+
     return samples
 
 
-def prepare_spoken_script(title_str, overlay_str, caption_str):
-    """
-    Replaces foreign words in the spoken voiceover script ONLY (leaving on-screen visual text untouched)
-    so Chatterbox Standard reads the entire quote smoothly without stumbling over foreign spellings.
-    """
-    spoken = PARALINGUISTIC_TAG_RE.sub("", overlay_str)
-    spoken = spoken.replace("…", "...").replace("\u2014", ", ").replace("\u2013", ", ")
-
-    for word, phonetic in sorted(SMOOTH_SPOKEN_MAP.items(), key=lambda x: len(x[0]), reverse=True):
-        if word in spoken:
-            spoken = spoken.replace(word, phonetic)
-
-    clean_title = (title_str or "").strip()
-    if clean_title and clean_title in spoken and clean_title not in SMOOTH_SPOKEN_MAP:
-        first_line = caption_str.splitlines()[0] if caption_str else ""
-        m = re.search(r'\(([^)]+)\)', first_line)
-        if m:
-            spoken = spoken.replace(clean_title, m.group(1).strip())
-
-    return re.sub(r'\s+', ' ', spoken).strip()
+def prepare_tts_text(text):
+    text = strip_audio_tags(text)
+    text = (
+        text.replace("…", ", ")
+        .replace("...", ", ")
+        .replace("\u2014", ", ")
+        .replace("\u2013", ", ")
+    )
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def generate_chatterbox_voiceover(title_word, text, caption_text):
-    """
-    Generates reference-cloned Chatterbox Standard narration synced 1-to-1 with each visual stanza,
-    using SMOOTH_SPOKEN_MAP for natural foreign-word pronunciation and Clarity EQ mastering.
-    """
-    raw_stanzas = split_body_stanzas(text)
-    phrases = [
-        prepare_spoken_script(title_word, s.replace("\n", " "), caption_text)
-        for s in raw_stanzas
+# ============================================================================
+# 12. KOKORO-82M + LAVASR + SPOTIFY PEDALBOARD VOICE GENERATOR
+# ============================================================================
+
+def _record_stanza_split(splits_out, raw_stanza_text, wav_np, sr):
+    """Detects and appends the breath/comma split timestamp (or None) for a stanza."""
+    if not raw_stanza_text:
+        splits_out.append(None)
+        return
+    beats = split_stanza_subbeats(raw_stanza_text, max_chars=48)
+    if len(beats) == 2:
+        splits_out.append(find_clause_split_offset(wav_np, sr, target_ratio=beats[0][1]))
+    else:
+        splits_out.append(None)
+
+
+KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+KOKORO_VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+
+
+def ensure_kokoro_models():
+    """Resolves or downloads Kokoro-82M ONNX and voices-v1.0.bin into ~/.cache/kokoro_lavasr."""
+    cache_dir = os.path.expanduser("~/.cache/kokoro_lavasr")
+    search_dirs = [
+        ".",
+        "models",
+        os.path.join("..", "kokoro-lavasr-lab"),
+        r"G:\antigravitiy\kokoro-lavasr-lab",
+        cache_dir,
     ]
-    phrases = [p for p in phrases if p]
-    if not phrases:
-        phrases = ["Peace comes from within."]
+    model_path = None
+    voices_path = None
+    for d in search_dirs:
+        mp = os.path.join(d, "kokoro-v1.0.onnx")
+        vp = os.path.join(d, "voices-v1.0.bin")
+        if model_path is None and os.path.isfile(mp) and os.path.getsize(mp) > 50_000_000:
+            model_path = mp
+        if voices_path is None and os.path.isfile(vp) and os.path.getsize(vp) > 1_000_000:
+            voices_path = vp
 
-    ref_clip = prepare_reference_voice_clip()
-    sentence_start_times = []
-    raw_gen = False
-    similarities = []
+    os.makedirs(cache_dir, exist_ok=True)
+    for url, cur_path, name, min_sz in [
+        (KOKORO_MODEL_URL, model_path, "kokoro-v1.0.onnx", 50_000_000),
+        (KOKORO_VOICES_URL, voices_path, "voices-v1.0.bin", 1_000_000),
+    ]:
+        if cur_path is not None:
+            continue
+        dst = os.path.join(cache_dir, name)
+        if not (os.path.isfile(dst) and os.path.getsize(dst) > min_sz):
+            print(f"Downloading Kokoro asset '{name}'...")
+            with requests.get(url, stream=True, timeout=300) as r:
+                r.raise_for_status()
+                tmp_dst = dst + ".part"
+                with open(tmp_dst, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                os.replace(tmp_dst, dst)
+        if name == "kokoro-v1.0.onnx":
+            model_path = dst
+        else:
+            voices_path = dst
+    return model_path, voices_path
+
+
+def parse_kokoro_blend_spec(spec, kokoro):
+    """Parses 'af_nicole:0.65,bm_george:0.45' or JSON blend list and returns normalized Kokoro voice tensor."""
+    available = set(kokoro.get_voices())
+    if isinstance(spec, (list, dict)):
+        spec = _coerce_blend_spec(spec)
+    parts = [p.strip() for p in re.split(r"[,+]", spec or "") if p.strip()]
+    entries = []
+    for part in parts:
+        if ":" in part:
+            name, w = part.split(":", 1)
+            entries.append((name.strip(), float(w.strip())))
+        else:
+            entries.append((part.strip(), 1.0))
+    if not entries:
+        entries = [("af_nicole", 0.65), ("bm_george", 0.45)]
+    for name, w in entries:
+        if name not in available:
+            raise ValueError(f"Unknown Kokoro voice '{name}'.")
+        if w < 0:
+            raise ValueError(f"Negative weight for Kokoro voice '{name}'.")
+    total_w = sum(w for _, w in entries)
+    if total_w <= 0:
+        raise ValueError("Kokoro blend weights must sum > 0.")
+
+    blended = np.zeros_like(kokoro.get_voice_style(entries[0][0]), dtype=np.float32)
+    desc = []
+    for name, w in entries:
+        frac = w / total_w
+        blended += kokoro.get_voice_style(name).astype(np.float32) * frac
+        desc.append(f"{name}={frac:.2f}")
+    return blended, " + ".join(desc)
+
+
+def apply_rubberband_pitch_tempo_samples(wav_np, sr, pitch_st=0.0, tempo=1.0):
+    """Applies Rubberband pitch shift (semitones) and pitch-preserved tempo shift cleanly."""
+    if abs(pitch_st) <= 0.01 and abs(tempo - 1.0) <= 0.01:
+        return np.asarray(wav_np, dtype=np.float32)
+    pitch_ratio = 2.0 ** (float(pitch_st) / 12.0)
+    clamped_tempo = max(0.5, min(2.0, float(tempo)))
+    af = f"rubberband=tempo={clamped_tempo:.5f}:pitch={pitch_ratio:.5f}"
+    sf.write("_rb_in.wav", np.asarray(wav_np, dtype=np.float32), int(sr), subtype="FLOAT")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", "_rb_in.wav", "-af", af, "-ar", str(int(sr)), "-ac", "1", "-c:a", "pcm_f32le", "_rb_out.wav"],
+            check=True,
+            capture_output=True,
+        )
+        out, _ = sf.read("_rb_out.wav", dtype="float32")
+        if out.ndim > 1:
+            out = out.mean(axis=1)
+        return np.asarray(out, dtype=np.float32)
+    except Exception as e:
+        err_detail = ""
+        if hasattr(e, "stderr") and e.stderr:
+            err_detail = f" | {e.stderr.decode(errors='ignore').strip()[:200]}"
+        print(f"Rubberband pitch/tempo fallback ({e}{err_detail}); adjusting tempo cleanly.")
+        return adjust_speed(wav_np, sr, clamped_tempo)
+
+
+def _find_lavasr_onnx_dir():
+    """Finds local/cached directory holding LavaSR ONNX backbone+spec_head+config."""
+    search_dirs = [
+        ".",
+        "lavasr_models",
+        "models",
+        os.path.join("..", "kokoro-lavasr-lab"),
+        r"G:\antigravitiy\kokoro-lavasr-lab",
+        os.path.expanduser("~/.cache/kokoro_lavasr"),
+    ]
+    for d in search_dirs:
+        if (
+            os.path.isfile(os.path.join(d, "enhancer_backbone.onnx"))
+            and os.path.isfile(os.path.join(d, "enhancer_spec_head.onnx"))
+            and os.path.isfile(os.path.join(d, "config.yaml"))
+        ):
+            return d
+    return None
+
+
+def _get_lavasr_enhancer():
+    """Loads LavaSR-ONNX if weights exist locally, else PyTorch LavaEnhance2 ('YatharthS/LavaSR')."""
+    onnx_dir = _find_lavasr_onnx_dir()
+    if onnx_dir is not None:
+        try:
+            from lavasr_core import FastLRMerge, LavaSR as LavaSRONNX, _resample_poly_1d
+
+            lava = LavaSRONNX(
+                config=os.path.join(onnx_dir, "config.yaml"),
+                denoiser_onnx=(
+                    os.path.join(onnx_dir, "denoiser_core_legacy_fixed63.onnx")
+                    if os.path.isfile(os.path.join(onnx_dir, "denoiser_core_legacy_fixed63.onnx"))
+                    else "denoiser_core_legacy_fixed63.onnx"
+                ),
+                enhancer_backbone_onnx=os.path.join(onnx_dir, "enhancer_backbone.onnx"),
+                enhancer_spec_head_onnx=os.path.join(onnx_dir, "enhancer_spec_head.onnx"),
+                ort_providers=["CPUExecutionProvider"],
+                ort_intra_op_num_threads=LAVASR_INTRA_THREADS,
+                ort_inter_op_num_threads=LAVASR_INTER_THREADS,
+            )
+
+            def _run_onnx(wav_np, sr_in):
+                lava.enhancer.merge = FastLRMerge(
+                    sample_rate=48000, cutoff=LAVASR_CUTOFF, transition_bins=LAVASR_TRANSITION_BINS
+                )
+                arr = np.asarray(wav_np, dtype=np.float32).ravel()
+                if LAVASR_KEEP_24K and not LAVASR_DENOISE:
+                    wav_48k = _resample_poly_1d(arr, int(sr_in), 48000)[None, :]
+                    return np.asarray(lava.enhancer.infer(wav_48k), dtype=np.float32).ravel(), 48000
+                w16 = _resample_poly_1d(arr, int(sr_in), 16000)[None, :]
+                return np.asarray(lava.enhance(w16, apply_denoise=LAVASR_DENOISE), dtype=np.float32).ravel(), 48000
+
+            print(f"Loaded LavaSR-ONNX from '{onnx_dir}' (keep_24k={LAVASR_KEEP_24K}, cutoff={LAVASR_CUTOFF} Hz, bins={LAVASR_TRANSITION_BINS}).")
+            return _run_onnx, "onnx"
+        except Exception as e_onnx:
+            print(f"LavaSR-ONNX init warning ({e_onnx}); trying PyTorch LavaSR...")
 
     try:
-        if VOICE_MODEL not in ("standard", "turbo"):
-            raise ValueError("VOICE_MODEL must be standard or turbo.")
+        import torch
+        import torchaudio
+        from LavaSR.model import LavaEnhance2
+        from LavaSR.enhancer.linkwitz_merge import FastLRMerge as TorchLRMerge
 
-        use_standard = (VOICE_MODEL == "standard")
-        if use_standard:
-            from chatterbox.tts import ChatterboxTTS
-            print("Loading Chatterbox Standard on CPU...")
-            tts_model = ChatterboxTTS.from_pretrained(device="cpu")
-        else:
-            from chatterbox.tts_turbo import ChatterboxTurboTTS
-            print("Loading Chatterbox Turbo on CPU...")
-            tts_model = ChatterboxTurboTTS.from_pretrained(device="cpu")
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        model = LavaEnhance2("YatharthS/LavaSR", dev)
 
-        sr = int(getattr(tts_model, "sr", 24000))
-        ref_emb = None
-
-        if ref_clip and os.path.exists(ref_clip):
-            print("Preparing reference speaker conditionals...")
-            if use_standard:
-                tts_model.prepare_conditionals(ref_clip, exaggeration=VOICE_EXAGGERATION)
-            else:
-                tts_model.prepare_conditionals(ref_clip, norm_loudness=True)
-            ref_emb = load_reference_embedding(tts_model, ref_clip)
-        else:
-            print("WARNING: Chatterbox will use its default voice.")
-
-        if use_standard:
-            gen_kwargs = dict(
-                temperature=VOICE_TEMPERATURE,
-                repetition_penalty=1.20,
-                min_p=0.05,
-                top_p=1.0,
-                exaggeration=VOICE_EXAGGERATION,
-                cfg_weight=VOICE_CFG_WEIGHT
+        def _run_torch(wav_np, sr_in):
+            arr = np.asarray(wav_np, dtype=np.float32).ravel()
+            wav_t = torch.from_numpy(arr).to(model.device).unsqueeze(0)
+            model.bwe_model.lr_refiner = TorchLRMerge(
+                sample_rate=48000,
+                cutoff=LAVASR_CUTOFF,
+                transition_bins=LAVASR_TRANSITION_BINS,
+                device=model.device,
             )
-        else:
-            gen_kwargs = dict(
-                temperature=VOICE_TEMPERATURE,
-                repetition_penalty=1.18,
-                top_p=0.95
-            )
+            with torch.inference_mode():
+                if LAVASR_KEEP_24K and not LAVASR_DENOISE:
+                    # Resample cleanly 24 kHz -> 48 kHz directly.
+                    wav_48k = wav_t if int(sr_in) == 48000 else torchaudio.functional.resample(wav_t, int(sr_in), 48000)
+                else:
+                    # Standard LavaSR path (keep_24k=False): 24 kHz -> 16 kHz -> optional ULUNAS denoise -> 48 kHz BWE.
+                    wav_16k = wav_t if int(sr_in) == 16000 else torchaudio.functional.resample(wav_t, int(sr_in), 16000)
+                    if LAVASR_DENOISE:
+                        wav_16k = model.denoiser_model.infer(wav_16k)
+                    wav_48k = torchaudio.functional.resample(wav_16k, 16000, 48000)
+                out = model.bwe_model.infer(wav_48k).reshape(-1)
+            return out.detach().cpu().numpy().squeeze().astype(np.float32), 48000
 
-        try:
-            import torch
-        except Exception:
-            torch = None
+        print(f"Loaded PyTorch LavaSR ('YatharthS/LavaSR', keep_24k={LAVASR_KEEP_24K}, cutoff={LAVASR_CUTOFF} Hz).")
+        return _run_torch, "pytorch"
+    except Exception as e_pt:
+        print(f"WARNING: LavaSR unavailable ({e_pt}); resampling cleanly to 48000 Hz.")
+        return None, "resample"
 
-        segments = []
-        cumulative_samples = 0
-        total_phrases = len(phrases)
-        pause_rng = random.Random(VOICE_SEED)
 
-        for i, phrase in enumerate(phrases):
-            sent_start_sec = round(VO_START_DELAY + (cumulative_samples / float(sr)), 2)
-            sentence_start_times.append(sent_start_sec)
-            print(f"\nGenerating stanza {i + 1}/{total_phrases} (starts at {sent_start_sec:.2f}s): {phrase}")
+def _gemini_headers(api_key):
+    return {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
 
-            n_takes = VOICE_CANDIDATES if ref_emb is not None else 1
-            takes = []
 
-            for c in range(n_takes):
-                if torch is not None:
-                    torch.manual_seed(VOICE_SEED + i * 101 + c * 13)
+def _resolve_gemini_voice(api_key, requested_voice):
+    """
+    Resolves a requested voice name/display_name (e.g. 'riko') or ID against
+    GET /v1beta/voices so Extended Voice Library names resolve cleanly.
+    """
+    target = (requested_voice or "").strip()
+    if not target:
+        return "Kore"
+    if target.startswith(("voice_", "voicekey_")):
+        return target
 
-                wav_tensor = tts_model.generate(phrase, **gen_kwargs)
-                wav_np = wav_tensor.squeeze().detach().cpu().numpy().astype(np.float32)
-                if wav_np.ndim > 1:
-                    wav_np = wav_np.mean(axis=0)
-
-                if len(wav_np) < int(sr * 0.25):
-                    raise RuntimeError("Generated speech segment is unexpectedly short.")
-
-                score = voice_similarity(tts_model, ref_emb, wav_np, sr)
-                var = pitch_variation(wav_np, sr) if n_takes > 1 else 0.0
-                print(
-                    f"Take {c + 1}/{n_takes}: "
-                    f"similarity={score if score is None else round(score, 4)}, "
-                    f"pitch variation={var:.3f}"
-                )
-                takes.append((wav_np, score, var))
-
-            scored = [t for t in takes if t[1] is not None]
-            if scored:
-                top = max(t[1] for t in scored)
-                close = [t for t in scored if t[1] >= top - 0.01]
-                best_wav, best_score, best_var = max(close, key=lambda t: t[2])
-                similarities.append(best_score)
-                print(f"Selected take: similarity={best_score:.4f}, pitch variation={best_var:.3f}")
-            else:
-                best_wav = takes[0][0]
-
-            best_wav = slow_down(best_wav, sr, VOICE_SPEED)
-            best_wav = apply_edge_fade(best_wav, sr=sr, fade_ms=25)
-            segments.append(best_wav)
-            cumulative_samples += len(best_wav)
-
-            if i < total_phrases - 1:
-                next_is_final = (i + 1 == total_phrases - 1)
-                pause_sec = FINAL_STANZA_PAUSE_SEC if next_is_final else STANZA_PAUSE_SEC
-                pause_sec *= pause_rng.uniform(0.94, 1.06)
-                pause_samples = np.zeros(int(sr * pause_sec), dtype=np.float32)
-                segments.append(pause_samples)
-                cumulative_samples += len(pause_samples)
-
-        segments.append(np.zeros(int(sr * 0.50), dtype=np.float32))
-        sf.write("voice_raw.wav", np.concatenate(segments), sr)
-
-        if os.path.exists("voice_raw.wav") and os.path.getsize("voice_raw.wav") > 2000:
-            print("\nChatterbox voice generation completed.")
-            raw_gen = True
-            if VOICE_REPORT and similarities:
-                print(
-                    "VOICE MATCH REPORT: "
-                    f"mean similarity={np.mean(similarities):.4f}; "
-                    f"minimum similarity={np.min(similarities):.4f}; "
-                    f"total takes selected={len(similarities)}"
-                )
-
+    lang_prefix = (KOKORO_LANG or "en-us").split("-", 1)[0].lower()
+    try:
+        resp = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/voices",
+            headers={"x-goog-api-key": api_key},
+            params={"search": target, "page_size": 100},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            voices = resp.json().get("voices") or []
+            t_low = target.lower()
+            exact_id = [v for v in voices if str(v.get("id") or "").lower() == t_low]
+            exact_disp = [v for v in voices if str(v.get("display_name") or "").lower() == t_low]
+            pool = exact_id or exact_disp
+            if pool:
+                preferred = [
+                    v for v in pool
+                    if str(v.get("language_code") or "").lower().startswith(lang_prefix)
+                ]
+                chosen = preferred[0] if preferred else pool[0]
+                resolved = str(chosen.get("id") or target)
+                if resolved != target:
+                    print(
+                        f"Resolved Gemini voice '{target}' -> '{resolved}' "
+                        f"(display_name='{chosen.get('display_name', '')}', lang='{chosen.get('language_code', '')}')"
+                    )
+                return resolved
     except Exception as e:
-        if not ALLOW_VOICE_FALLBACK:
-            raise RuntimeError(
-                f"Chatterbox voice cloning failed: {e}. Strict voice matching is enabled. "
-                "Set ALLOW_VOICE_FALLBACK=1 to permit Edge-TTS fallback."
-            ) from e
-        print(f"Chatterbox error ({e}), falling back to Edge-TTS...")
+        print(f"Gemini voice lookup warning ({e}); using '{target}' directly.")
 
-    if not raw_gen and ALLOW_VOICE_FALLBACK:
-        sentence_start_times = []
+    return target
+
+
+def _decode_gemini_audio(audio_b64, mime_type="audio/wav"):
+    """Decodes base64 WAV or L16 PCM returned by Gemini 3.8 Flash TTS into mono float32 + sr."""
+    raw_bytes = base64.b64decode(audio_b64)
+    if not raw_bytes:
+        raise RuntimeError("Gemini TTS returned empty audio payload.")
+    mt = (mime_type or "").lower()
+    if "l16" in mt or "pcm" in mt:
+        sr_m = re.search(r"rate=(\d+)", mt)
+        sr = int(sr_m.group(1)) if sr_m else 24000
+        samples = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        return samples.ravel(), sr
+    wav_np, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+    if wav_np.ndim > 1:
+        wav_np = wav_np.mean(axis=1)
+    return np.asarray(wav_np, dtype=np.float32).ravel(), int(sr)
+
+
+def _call_gemini_tts_phrase(api_key, text, voice_name, allow_voice_lookup=True):
+    """
+    Calls Gemini 3.8 Flash TTS (v1beta/interactions) once cleanly (`store: False`).
+    Only falls back to GET /v1beta/voices if the direct voice name is rejected (HTTP 400).
+    """
+    content_item = {"type": "text", "text": text}
+    if GEMINI_TTS_STYLE:
+        content_item["annotations"] = [{"type": "speech_metadata", "style": GEMINI_TTS_STYLE}]
+
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    candidate_voices = []
+    if voice_name:
+        if voice_name[0].islower() and not voice_name.startswith(("voice_", "voicekey_")) and "_" not in voice_name:
+            candidate_voices.append(voice_name.title())
+            candidate_voices.append(voice_name)
+        else:
+            candidate_voices.append(voice_name)
+    else:
+        candidate_voices.append("Riko")
+
+    last_err = None
+    tried = set()
+    idx = 0
+    while idx < len(candidate_voices):
+        v_cand = candidate_voices[idx]
+        idx += 1
+        if v_cand in tried:
+            continue
+        tried.add(v_cand)
+        payload_body = {
+            "model": GEMINI_TTS_MODEL,
+            "store": False,
+            "input": [{"type": "user_input", "content": [content_item]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": v_cand}]},
+        }
+        for attempt in range(GEMINI_TTS_MAX_RETRIES + 1):
+            try:
+                resp = requests.post(
+                    url,
+                    headers=_gemini_headers(api_key),
+                    json=payload_body,
+                    timeout=GEMINI_TTS_TIMEOUT,
+                )
+            except Exception as exc:
+                last_err = exc
+                if attempt < GEMINI_TTS_MAX_RETRIES:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Gemini TTS request failed: {exc}") from exc
+
+            if resp.status_code == 200:
+                data = resp.json()
+                audio_part = None
+                for step in data.get("steps") or []:
+                    if step.get("type") == "model_output":
+                        for c in step.get("content") or []:
+                            if c.get("type") == "audio" and c.get("data"):
+                                audio_part = c
+                if audio_part is None and isinstance(data.get("output_audio"), dict) and data["output_audio"].get("data"):
+                    audio_part = data["output_audio"]
+                if not audio_part:
+                    raise RuntimeError(f"Gemini TTS response missing audio content: {str(data)[:240]}")
+
+                wav_np, sr = _decode_gemini_audio(audio_part["data"], audio_part.get("mime_type", "audio/wav"))
+                if len(wav_np) < int(sr * 0.12) or float(np.max(np.abs(wav_np))) < 1e-4:
+                    raise RuntimeError("Gemini TTS returned silent or truncated audio.")
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                return wav_np, sr, v_cand, usage
+
+            err_body = resp.text[:300]
+            last_err = RuntimeError(f"HTTP {resp.status_code}: {err_body}")
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < GEMINI_TTS_MAX_RETRIES:
+                ra = resp.headers.get("Retry-After", "").strip()
+                wait_s = min(8.0, float(ra)) if ra.replace(".", "", 1).isdigit() else 1.5 * (attempt + 1)
+                print(f"Gemini TTS HTTP {resp.status_code}; retrying in {wait_s:.1f}s...")
+                time.sleep(wait_s)
+                continue
+            if resp.status_code == 400 and "voice" in err_body.lower():
+                if allow_voice_lookup and idx >= len(candidate_voices):
+                    resolved = _resolve_gemini_voice(api_key, voice_name)
+                    if resolved and resolved not in tried:
+                        candidate_voices.append(resolved)
+                print(f"Gemini voice '{v_cand}' rejected; trying fallback candidate...")
+                break
+            raise last_err
+
+    raise last_err or RuntimeError("Gemini TTS synthesis failed.")
+
+
+def _trim_silence_with_margin(wav_np, sr, pre_ms=35, post_ms=45, thresh_floor=0.004):
+    """Trims leading/trailing silence while keeping a gentle breath margin so words aren't clipped."""
+    arr = np.asarray(wav_np, dtype=np.float32).ravel()
+    if len(arr) < int(sr * 0.10):
+        return arr
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-5:
+        return arr
+    thr = max(thresh_floor, peak * 0.025)
+    nz = np.flatnonzero(np.abs(arr) >= thr)
+    if len(nz) == 0:
+        return arr
+    s_idx = max(0, int(nz[0]) - int(sr * pre_ms / 1000.0))
+    e_idx = min(len(arr), int(nz[-1]) + 1 + int(sr * post_ms / 1000.0))
+    return arr[s_idx:e_idx]
+
+
+def _split_single_gemini_audio(wav_np, sr, phrases):
+    """
+    Splits a single full-Reel Gemini TTS waveform into per-stanza clips by aligning
+    detected silent `<long pause>` intervals to stanza character proportions via DP.
+    """
+    n_phrases = len(phrases)
+    full = _trim_silence_with_margin(wav_np, sr, pre_ms=35, post_ms=45)
+    if n_phrases <= 1:
+        return [full]
+
+    total_len = len(full)
+    total_dur = total_len / float(sr)
+    win = max(64, int(round(sr * 0.030)))
+    hop = max(32, int(round(sr * 0.010)))
+    if total_len <= win + hop:
+        return [full]
+
+    starts = np.arange(0, total_len - win + 1, hop)
+    env = np.array(
+        [float(np.sqrt(np.mean(full[s : s + win] ** 2) + 1e-12)) for s in starts],
+        dtype=np.float32,
+    )
+    active = env[env > 0.012]
+    med_active = float(np.median(active)) if len(active) else float(np.median(env))
+    sil_thr = max(0.007, min(0.022, med_active * 0.09))
+
+    # Extract contiguous silent pause candidates [(mid_t, dur_s, min_rms), ...]
+    cands = []
+    in_sil = False
+    sil_start = 0
+    for idx_e, val in enumerate(env):
+        if val < sil_thr and not in_sil:
+            in_sil = True
+            sil_start = idx_e
+        elif val >= sil_thr and in_sil:
+            in_sil = False
+            if idx_e > sil_start:
+                t0 = (starts[sil_start] + win // 2) / float(sr)
+                t1 = (starts[idx_e - 1] + win // 2) / float(sr)
+                dur = max(hop / float(sr), t1 - t0)
+                if dur >= 0.07 and 0.35 <= (t0 + t1) * 0.5 <= total_dur - 0.35:
+                    min_r = float(np.min(env[sil_start:idx_e]))
+                    cands.append(((t0 + t1) * 0.5, dur, min_r))
+
+    weights = [
+        max(8, len(p)) + (8 if p.rstrip().endswith((".", "!", "?")) else 0)
+        for p in phrases
+    ]
+    w_total = float(sum(weights))
+    seg_fracs = [w / w_total for w in weights]
+    cum_fracs = [sum(weights[: k + 1]) / w_total for k in range(n_phrases - 1)]
+
+    # Supplement with local minimum-RMS valleys if fewer pauses were found than needed splits
+    if len(cands) < n_phrases - 1:
+        used_t = [c[0] for c in cands]
+        for cf in cum_fracs:
+            tc = cf * total_dur
+            lo = max(0.35, tc - 0.20 * total_dur)
+            hi = min(total_dur - 0.35, tc + 0.20 * total_dur)
+            mask = (starts / float(sr) >= lo) & (starts / float(sr) <= hi)
+            if np.any(mask):
+                sub_idx = np.flatnonzero(mask)
+                best_i = sub_idx[int(np.argmin(env[sub_idx]))]
+                t_val = (starts[best_i] + win // 2) / float(sr)
+                if all(abs(t_val - ut) > 0.20 for ut in used_t):
+                    cands.append((t_val, 0.08, float(env[best_i])))
+                    used_t.append(t_val)
+        cands.sort(key=lambda c: c[0])
+
+    n_cuts = n_phrases - 1
+    chosen_cuts = None
+    if len(cands) >= n_cuts:
+        m = len(cands)
+        INF = 1e12
+        dp = np.full((n_cuts, m), INF, dtype=np.float64)
+        parent = np.full((n_cuts, m), -1, dtype=np.int32)
+
+        min_seg_0 = max(0.35, 0.30 * seg_fracs[0] * total_dur)
+        for j, (t_j, dur_j, min_r_j) in enumerate(cands):
+            if t_j < min_seg_0:
+                continue
+            global_err = abs((t_j / total_dur) - cum_fracs[0])
+            seg_err = abs((t_j / total_dur) - seg_fracs[0])
+            pause_bonus = -0.85 * min(dur_j, 1.2)
+            rms_pen = 0.35 * (min_r_j / max(med_active, 1e-4))
+            dp[0, j] = 2.5 * global_err + 3.0 * seg_err + pause_bonus + rms_pen
+
+        for k in range(1, n_cuts):
+            min_seg_k = max(0.35, 0.30 * seg_fracs[k] * total_dur)
+            for j, (t_j, dur_j, min_r_j) in enumerate(cands):
+                global_err = abs((t_j / total_dur) - cum_fracs[k])
+                pause_bonus = -0.85 * min(dur_j, 1.2)
+                rms_pen = 0.35 * (min_r_j / max(med_active, 1e-4))
+                best_val = INF
+                best_prev = -1
+                for i_p in range(j):
+                    if dp[k - 1, i_p] >= INF * 0.5:
+                        continue
+                    dt = t_j - cands[i_p][0]
+                    if dt < min_seg_k:
+                        continue
+                    seg_err = abs((dt / total_dur) - seg_fracs[k])
+                    cand_cost = dp[k - 1, i_p] + 2.5 * global_err + 3.0 * seg_err + pause_bonus + rms_pen
+                    if cand_cost < best_val:
+                        best_val = cand_cost
+                        best_prev = i_p
+                dp[k, j] = best_val
+                parent[k, j] = best_prev
+
+        min_tail = max(0.35, 0.30 * seg_fracs[-1] * total_dur)
+        best_last_cost = INF
+        best_last_j = -1
+        for j in range(m):
+            if dp[n_cuts - 1, j] >= INF * 0.5:
+                continue
+            rem = total_dur - cands[j][0]
+            if rem < min_tail:
+                continue
+            tail_err = abs((rem / total_dur) - seg_fracs[-1])
+            tot_cost = dp[n_cuts - 1, j] + 3.0 * tail_err
+            if tot_cost < best_last_cost:
+                best_last_cost = tot_cost
+                best_last_j = j
+
+        if best_last_j >= 0:
+            idxs = [best_last_j]
+            cur = best_last_j
+            for k in range(n_cuts - 1, 0, -1):
+                cur = int(parent[k, cur])
+                idxs.append(cur)
+            idxs.reverse()
+            chosen_cuts = [cands[idx][0] for idx in idxs]
+
+    if not chosen_cuts or len(chosen_cuts) != n_cuts:
+        chosen_cuts = [cf * total_dur for cf in cum_fracs]
+
+    bounds = [0] + [int(round(t * sr)) for t in chosen_cuts] + [total_len]
+    segments = []
+    for k in range(n_phrases):
+        seg = _trim_silence_with_margin(full[bounds[k] : bounds[k + 1]], sr, pre_ms=35, post_ms=45)
+        segments.append(seg)
+    return segments
+
+
+def _finalize_gemini_stanza(wav_np, stanza_raw, target_sr, stanza_splits):
+    """Applies configured pitch-preserved Gemini speed (GEMINI_TTS_SPEED), soft edge fade, and split tracking."""
+    if abs(GEMINI_TTS_SPEED - 1.0) > 0.01:
+        wav_np = apply_rubberband_pitch_tempo_samples(
+            wav_np, target_sr, pitch_st=0.0, tempo=GEMINI_TTS_SPEED
+        )
+    wav_np = apply_edge_fade(wav_np, sr=target_sr, fade_ms=4)
+    _record_stanza_split(stanza_splits, stanza_raw, wav_np, target_sr)
+    return wav_np
+
+
+def generate_gemini_voiceover(phrase_stanzas, phrases):
+    """
+    Primary TTS engine: Gemini 3.8 Flash TTS (v1beta/interactions).
+    Uses ONE single API request per video (`GEMINI_SINGLE_CALL=1` default) with inline `<long pause>`
+    markers and silence-valley splitting so per-line video scenes & captions stay in exact sync.
+    """
+    global LAST_STANZA_SPLIT_OFFSETS
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    from scipy import signal as scipy_signal
+
+    lava_runner, lava_backend = _get_lavasr_enhancer() if (GEMINI_USE_LAVASR and USE_LAVASR) else (None, "off")
+    target_sr = 48000
+    total_phrases = len(phrases)
+    stanza_arrays = []
+    stanza_splits = []
+
+    if GEMINI_SINGLE_CALL:
+        combined_text = "\n\n<long pause>\n\n".join(phrases)
+        full_wav, sr_in, used_v, usage = _call_gemini_tts_phrase(
+            GEMINI_API_KEY, combined_text, GEMINI_TTS_VOICE, allow_voice_lookup=True
+        )
+        print(
+            f"Gemini Primary TTS -> 1 API call | model={GEMINI_TTS_MODEL} | voice={used_v} | "
+            f"speed={GEMINI_TTS_SPEED:.2f}x | style='{GEMINI_TTS_STYLE or 'default'}' | "
+            f"lavasr={GEMINI_USE_LAVASR} | usage={usage or {}}"
+        )
+        if lava_runner is not None:
+            full_wav, out_sr = lava_runner(full_wav, sr_in)
+            if int(out_sr) != target_sr:
+                g = math.gcd(int(out_sr), target_sr)
+                full_wav = scipy_signal.resample_poly(full_wav, target_sr // g, int(out_sr) // g).astype(np.float32)
+        elif int(sr_in) != target_sr:
+            g = math.gcd(int(sr_in), target_sr)
+            full_wav = scipy_signal.resample_poly(full_wav, target_sr // g, int(sr_in) // g).astype(np.float32)
+
+        raw_parts = _split_single_gemini_audio(full_wav, target_sr, phrases)
+        for i, wav_np in enumerate(raw_parts):
+            stanza_raw = phrase_stanzas[i] if phrase_stanzas and i < len(phrase_stanzas) else phrases[i]
+            stanza_arrays.append(_finalize_gemini_stanza(wav_np, stanza_raw, target_sr, stanza_splits))
+    else:
+        print(
+            f"Gemini Primary TTS (per-stanza mode) -> model={GEMINI_TTS_MODEL} | voice={GEMINI_TTS_VOICE} | "
+            f"speed={GEMINI_TTS_SPEED:.2f}x | style='{GEMINI_TTS_STYLE or 'default'}' | lavasr={GEMINI_USE_LAVASR}"
+        )
+        active_voice = GEMINI_TTS_VOICE
+        for i, phrase in enumerate(phrases):
+            if i > 0 and GEMINI_TTS_DELAY > 0:
+                time.sleep(GEMINI_TTS_DELAY)
+            wav_np, sr_in, used_v, _ = _call_gemini_tts_phrase(
+                GEMINI_API_KEY, phrase, active_voice, allow_voice_lookup=(i == 0)
+            )
+            active_voice = used_v
+            if lava_runner is not None:
+                wav_np, out_sr = lava_runner(wav_np, sr_in)
+                if int(out_sr) != target_sr:
+                    g = math.gcd(int(out_sr), target_sr)
+                    wav_np = scipy_signal.resample_poly(wav_np, target_sr // g, int(out_sr) // g).astype(np.float32)
+            elif int(sr_in) != target_sr:
+                g = math.gcd(int(sr_in), target_sr)
+                wav_np = scipy_signal.resample_poly(wav_np, target_sr // g, int(sr_in) // g).astype(np.float32)
+            stanza_raw = phrase_stanzas[i] if phrase_stanzas and i < len(phrase_stanzas) else phrase
+            stanza_arrays.append(_finalize_gemini_stanza(wav_np, stanza_raw, target_sr, stanza_splits))
+
+    segments = []
+    cumulative_samples = 0
+    sentence_start_times = []
+    sentence_end_times = []
+    for i, (phrase, wav_np) in enumerate(zip(phrases, stanza_arrays)):
+        sent_start_sec = round(VO_START_DELAY + (cumulative_samples / float(target_sr)), 2)
+        sentence_start_times.append(sent_start_sec)
+        print(f"Gemini stanza {i + 1}/{total_phrases} | Start={sent_start_sec:.2f}s | {phrase}")
+        segments.append(wav_np)
+        cumulative_samples += len(wav_np)
+        sentence_end_times.append(round(VO_START_DELAY + (cumulative_samples / float(target_sr)), 2))
+
+        if i < total_phrases - 1:
+            next_is_final = (i + 1 == total_phrases - 1)
+            ends_sentence = phrase.rstrip().endswith((".", "!", "?"))
+            pause_sec = (FINAL_STANZA_PAUSE_SEC if next_is_final else STANZA_PAUSE_SEC) if ends_sentence else min(STANZA_PAUSE_SEC, 0.28)
+            pause_samples = np.zeros(int(round(target_sr * pause_sec)), dtype=np.float32)
+            segments.append(pause_samples)
+            cumulative_samples += len(pause_samples)
+
+    segments.append(np.zeros(int(round(target_sr * 0.05)), dtype=np.float32))
+    sf.write("voice_raw.wav", np.concatenate(segments), target_sr, subtype="FLOAT")
+    LAST_STANZA_SPLIT_OFFSETS = stanza_splits
+    print(f"Gemini Primary TTS ({GEMINI_TTS_MODEL}, lavasr={lava_backend}) synthesis completed @ {target_sr} Hz.")
+    return sentence_start_times, sentence_end_times
+
+
+def generate_kokoro_voiceover(phrase_stanzas, phrases):
+    """
+    Synthesizes per-stanza blended Kokoro-82M speech, restores 48 kHz via LavaSR,
+    applies Rubberband pitch/tempo (-0.5 st, 1.0x default), and tracks exact timestamps.
+    """
+    from kokoro_onnx import Kokoro
+
+    global LAST_STANZA_SPLIT_OFFSETS
+    LAST_STANZA_SPLIT_OFFSETS = []
+    model_p, voices_p = ensure_kokoro_models()
+    kokoro = Kokoro(model_p, voices_p)
+    blended_style, blend_desc = parse_kokoro_blend_spec(KOKORO_BLEND, kokoro)
+    print(
+        f"Kokoro Studio engine -> blend: {blend_desc} | lang={KOKORO_LANG} | "
+        f"speed={KOKORO_SPEED:.2f}x | pause={KOKORO_SENTENCE_PAUSE:.2f}s | clause={KOKORO_CLAUSE_PAUSE:.2f}s | "
+        f"pitch={VOICE_PITCH_SEMITONES:+.1f}st | tempo={VOICE_TEMPO:.2f}x"
+    )
+
+    lava_runner, lava_backend = _get_lavasr_enhancer() if USE_LAVASR else (None, "off")
+    target_sr = 48000 if USE_LAVASR else 24000
+    segments = []
+    cumulative_samples = 0
+    sentence_start_times = []
+    sentence_end_times = []
+    total_phrases = len(phrases)
+
+    for i, phrase in enumerate(phrases):
+        sent_start_sec = round(VO_START_DELAY + (cumulative_samples / float(target_sr)), 2)
+        sentence_start_times.append(sent_start_sec)
+        print(f"\nGenerating Kokoro stanza {i + 1}/{total_phrases} | Start={sent_start_sec:.2f}s | {phrase}")
+
+        samples_24k, sr_k = kokoro.create(
+            text=phrase,
+            voice=blended_style,
+            speed=KOKORO_SPEED,
+            lang=KOKORO_LANG,
+            is_phonemes=False,
+            trim=KOKORO_TRIM,
+            sentence_pause=KOKORO_SENTENCE_PAUSE,
+            clause_pause=KOKORO_CLAUSE_PAUSE,
+            continuous=False,
+        )
+        wav_np = np.asarray(samples_24k, dtype=np.float32).ravel()
+        if USE_LAVASR:
+            if lava_runner is not None:
+                wav_np, out_sr = lava_runner(wav_np, sr_k)
+            else:
+                out_sr = 48000
+                sf.write("_rs_in.wav", wav_np, int(sr_k), subtype="FLOAT")
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", "_rs_in.wav", "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", "_rs_out.wav"],
+                    check=True, capture_output=True,
+                )
+                wav_np, _ = sf.read("_rs_out.wav", dtype="float32")
+            target_sr = out_sr
+        else:
+            target_sr = int(sr_k)
+
+        wav_np = apply_rubberband_pitch_tempo_samples(
+            wav_np, target_sr, pitch_st=VOICE_PITCH_SEMITONES, tempo=VOICE_TEMPO
+        )
+        wav_np = apply_edge_fade(wav_np, sr=target_sr, fade_ms=4)
+
+        stanza_raw = phrase_stanzas[i] if phrase_stanzas and i < len(phrase_stanzas) else phrase
+        _record_stanza_split(LAST_STANZA_SPLIT_OFFSETS, stanza_raw, wav_np, target_sr)
+        segments.append(wav_np)
+        cumulative_samples += len(wav_np)
+        sentence_end_times.append(round(VO_START_DELAY + (cumulative_samples / float(target_sr)), 2))
+
+        if i < total_phrases - 1:
+            next_is_final = (i + 1 == total_phrases - 1)
+            ends_sentence = phrase.rstrip().endswith((".", "!", "?"))
+            if ends_sentence:
+                pause_sec = FINAL_STANZA_PAUSE_SEC if next_is_final else STANZA_PAUSE_SEC
+            else:
+                pause_sec = min(STANZA_PAUSE_SEC, 0.28)
+            pause_samples = np.zeros(int(round(target_sr * pause_sec)), dtype=np.float32)
+            segments.append(pause_samples)
+            cumulative_samples += len(pause_samples)
+
+    segments.append(np.zeros(int(round(target_sr * 0.05)), dtype=np.float32))
+    sf.write("voice_raw.wav", np.concatenate(segments), target_sr, subtype="FLOAT")
+    print(f"Kokoro + LavaSR ({lava_backend}) voice synthesis completed @ {target_sr} Hz.")
+    return sentence_start_times, sentence_end_times
+
+
+def generate_voiceover(text):
+    """Synthesizes Gemini 3.8 Flash TTS (or Kokoro-82M + LavaSR fallback) with phonetic support."""
+    global LAST_STANZA_SPLIT_OFFSETS
+    LAST_STANZA_SPLIT_OFFSETS = []
+    ensure_assets()
+    raw_stanzas = [
+        s for s in split_stanzas(text)
+        if prepare_tts_text(join_stanza_lines_for_tts(s))
+    ]
+    if not raw_stanzas:
+        raw_stanzas = [
+            "Peace comes from within.",
+            "Do not seek it without."
+        ]
+
+    phrase_stanzas = list(raw_stanzas)
+    gemini_phrases = build_tts_stanzas(phrase_stanzas, engine="gemini")
+    kokoro_phrases = build_tts_stanzas(phrase_stanzas, engine="kokoro")
+    if len(gemini_phrases) != len(phrase_stanzas):
+        gemini_phrases = [prepare_tts_text(join_stanza_lines_for_tts(s)) for s in phrase_stanzas]
+    if len(kokoro_phrases) != len(phrase_stanzas):
+        kokoro_phrases = [prepare_tts_text(join_stanza_lines_for_tts(s)) for s in phrase_stanzas]
+
+    phrases = kokoro_phrases
+    used_engine = "kokoro"
+    if TTS_PRIMARY == "gemini":
         try:
-            import edge_tts
-            is_female = ("female" in DEFAULT_VOICE_GENDER)
-            fb_voice = "en-US-AvaMultilingualNeural" if is_female else "en-GB-RyanNeural"
-            clean_fb = " ... ".join(phrases)
-            print(f"Using Edge-TTS fallback: {fb_voice}")
-            communicate = edge_tts.Communicate(clean_fb, voice=fb_voice, rate="-8%", pitch="-2Hz")
-            asyncio.run(communicate.save("voice_edge.mp3"))
+            phrases = gemini_phrases
+            sentence_start_times, sentence_end_times = generate_gemini_voiceover(
+                phrase_stanzas, gemini_phrases
+            )
+            used_engine = "gemini"
+        except Exception as e_gem:
+            print(f"Gemini Primary TTS failed ({e_gem}); falling back to Kokoro + LavaSR...")
+            LAST_STANZA_SPLIT_OFFSETS = []
+            phrases = kokoro_phrases
+            sentence_start_times, sentence_end_times = generate_kokoro_voiceover(
+                phrase_stanzas, kokoro_phrases
+            )
+    else:
+        sentence_start_times, sentence_end_times = generate_kokoro_voiceover(
+            phrase_stanzas, kokoro_phrases
+        )
+
+    if not (os.path.exists("voice_raw.wav") and os.path.getsize("voice_raw.wav") > 2000):
+        raise RuntimeError(f"{used_engine} voiceover generation did not produce a valid audio file.")
+
+    # Broadcast Mastering:
+    # - Gemini primary: preserve native Gemini voice timbre -> optional trim/fade -> dual-mono stereo -> -16 LUFS
+    # - Kokoro secondary fallback: optional trim/fade -> Spotify Pedalboard ('nicole_adam_midnight') -> de-ess -> -16 LUFS
+    raw_input = "voice_raw.wav"
+    if VOICE_TRIM_START_SEC > 0 or VOICE_TRIM_END_SEC > 0 or VOICE_FADE_IN_MS > 0 or VOICE_FADE_OUT_MS > 0:
+        raw_arr, raw_sr = sf.read(raw_input, dtype="float32")
+        edited_arr = trim_and_fade_waveform(
+            raw_arr, raw_sr,
+            trim_start_sec=VOICE_TRIM_START_SEC,
+            trim_end_sec=VOICE_TRIM_END_SEC,
+            fade_in_ms=VOICE_FADE_IN_MS,
+            fade_out_ms=VOICE_FADE_OUT_MS,
+        )
+        sf.write("voice_trimmed.wav", edited_arr, raw_sr, subtype="FLOAT")
+        raw_input = "voice_trimmed.wav"
+
+    if used_engine == "gemini":
+        gem_master_sr = 48000
+        gem_af = "aformat=sample_rates=48000:channel_layouts=mono,pan=stereo|c0=c0|c1=c0,loudnorm=I=-16.0:TP=-1.5:LRA=6.0"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", raw_input,
+                "-af", gem_af,
+                "-ar", str(gem_master_sr), "-ac", "2", "-c:a", "pcm_f32le", "voice.wav"
+            ],
+            check=True
+        )
+        print("Applied clean EBU R128 mastering (-16.0 LUFS @ 48000 Hz) for Gemini TTS primary.")
+    else:
+        effective_preset = PEDALBOARD_PRESET
+        m_cfg = build_effective_master_cfg(effective_preset)
+        deess_i = max(0.0, min(1.0, float(m_cfg.get("deess_i", 0.0))))
+        target_lufs = float(m_cfg.get("lufs", -16.0))
+        lra = float(m_cfg.get("lra", 6.0))
+        master_sr = 48000 if USE_LAVASR else 44100
+
+        post_filters = []
+        if deess_i > 0.01 and effective_preset != "none":
+            post_filters.append(f"deesser=i={deess_i:.2f}:m=0.38:f=0.50:s=o")
+        post_filters.append("pan=stereo|c0=c0|c1=c0")
+        if target_lufs < -1.0 and effective_preset != "none":
+            post_filters.append(f"loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA={lra:.1f}")
+        post_af = ",".join(post_filters)
+
+        pre_filters = []
+        if VOICE_STRIP_SILENCE:
+            pre_filters.extend([
+                f"silenceremove=start_periods=1:start_duration=0.05:start_threshold={VOICE_SILENCE_DB:.1f}dB",
+                "areverse",
+                f"silenceremove=start_periods=1:start_duration=0.05:start_threshold={VOICE_SILENCE_DB:.1f}dB",
+                "areverse",
+            ])
+
+        pb_done = False
+        if USE_PEDALBOARD and effective_preset != "none":
+            # Stage 1: Prepare float mono WAV at master sample rate (with optional silence strip) before Pedalboard
+            pre_chain = [*pre_filters, f"aformat=sample_rates={master_sr}:channel_layouts=mono"]
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", raw_input,
+                        "-af", ",".join(pre_chain),
+                        "-ar", str(master_sr), "-ac", "1", "-c:a", "pcm_f32le",
+                        "voice_pre.wav"
+                    ],
+                    check=True,
+                    capture_output=True
+                )
+                # Stage 2: Spotify Pedalboard C++ studio EQ, compression, optional room, and limiter
+                pb_done = apply_pedalboard_mastering(
+                    "voice_pre.wav",
+                    "voice_pb.wav",
+                    preset=effective_preset,
+                    room_amount=VOICE_ROOM,
+                    cfg_override=m_cfg,
+                )
+            except Exception as e_pre:
+                print(f"Pedalboard pre-stage skipped: {e_pre}")
+
+        if pb_done:
+            # Stage 3: FFmpeg de-esser -> dual-mono stereo -> EBU R128 loudnorm (stereo BEFORE loudnorm)
             subprocess.run(
-                ["ffmpeg", "-y", "-i", "voice_edge.mp3", "-ar", "24000", "-ac", "1", "voice_raw.wav"],
+                [
+                    "ffmpeg", "-y", "-i", "voice_pb.wav",
+                    "-af", post_af,
+                    "-ar", str(master_sr), "-ac", "2", "-c:a", "pcm_f32le", "voice.wav"
+                ],
                 check=True
             )
-            if os.path.exists("voice_raw.wav") and os.path.getsize("voice_raw.wav") > 2000:
-                raw_gen = True
-        except Exception as e2:
-            print(f"Fallback TTS failed: {e2}")
+        else:
+            # Pure FFmpeg fallback chain driven from build_effective_master_cfg
+            chain = [*pre_filters, f"aformat=sample_rates={master_sr}:channel_layouts=mono"]
+            if effective_preset != "none":
+                if float(m_cfg.get("hp", 20.0)) > 20.0:
+                    chain.append(f"highpass=f={m_cfg['hp']:.0f}")
+                if abs(float(m_cfg.get("ls_g", 0.0))) > 0.01:
+                    chain.append(f"equalizer=f={m_cfg['ls_f']:.0f}:width_type=o:w=1.2:g={m_cfg['ls_g']:.1f}")
+                if abs(float(m_cfg.get("mid_g", 0.0))) > 0.01:
+                    chain.append(f"equalizer=f={m_cfg['mid_f']:.0f}:width_type=o:w={m_cfg['mid_q']:.1f}:g={m_cfg['mid_g']:.1f}")
+                if abs(float(m_cfg.get("pres_g", 0.0))) > 0.01:
+                    chain.append(f"equalizer=f={m_cfg['pres_f']:.0f}:width_type=o:w={m_cfg['pres_q']:.1f}:g={m_cfg['pres_g']:.1f}")
+                if abs(float(m_cfg.get("hs_g", 0.0))) > 0.01:
+                    chain.append(f"treble=g={m_cfg['hs_g']:.1f}:f={m_cfg['hs_f']:.0f}")
+                if float(m_cfg.get("ratio", 1.0)) > 1.01:
+                    chain.append(
+                        f"acompressor=threshold={m_cfg['comp_thr']}:ratio={m_cfg['ratio']}:"
+                        f"attack={m_cfg['att']:.0f}:release={m_cfg['rel']:.0f}:makeup={m_cfg['makeup']}"
+                    )
+                eff_room = max(0.0, min(0.6, VOICE_ROOM if VOICE_ROOM > 0 else float(m_cfg.get("room_wet", 0.0))))
+                if eff_room > 0.005:
+                    chain.append(f"aecho=0.9:0.9:40|85:{eff_room:.3f}|{eff_room / 2:.3f}")
+            chain.extend(post_filters)
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", raw_input,
+                        "-af", ",".join(chain),
+                        "-ar", str(master_sr), "-ac", "2", "-c:a", "pcm_f32le", "voice.wav"
+                    ],
+                    check=True
+                )
+            except Exception as e:
+                print(f"Mastering fallback: {e}")
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", raw_input,
+                        "-af", "pan=stereo|c0=c0|c1=c0,loudnorm=I=-16.0:TP=-1.5:LRA=6.0",
+                        "-ar", str(master_sr), "-ac", "2", "-c:a", "pcm_f32le", "voice.wav"
+                    ],
+                    check=True
+                )
 
-    if raw_gen:
-        match_eq = ""
-        if ref_clip and os.path.exists(ref_clip):
-            print("\nComparing reference and generated voice tone...")
-            match_eq = build_spectral_match_filter(ref_clip, "voice_raw.wav")
-            if VOICE_REPORT:
-                f_ref = median_pitch_hz(ref_clip)
-                f_gen = median_pitch_hz("voice_raw.wav")
-                if f_ref and f_gen:
-                    print(f"PITCH REPORT: reference={f_ref:.1f} Hz, generated={f_gen:.1f} Hz")
-
-        chain = [
-            "aformat=sample_rates=44100:channel_layouts=mono",
-            "highpass=f=75",
-            "equalizer=f=280:width_type=o:w=1.1:g=-1.8",
-            "equalizer=f=3000:width_type=o:w=1.2:g=1.8",
-            "treble=g=1.2:f=10000",
-        ]
-        if match_eq:
-            chain.append(match_eq)
-        if VOICE_ROOM > 0:
-            chain.append(f"aecho=0.9:0.9:40|85:{VOICE_ROOM:.3f}|{VOICE_ROOM / 2:.3f}")
-        chain += [
-            "acompressor=threshold=0.14:ratio=1.8:attack=18:release=200:makeup=1.1",
-            "deesser=i=0.22:m=0.35:f=0.50:s=o",
-            "loudnorm=I=-14:TP=-1.5:LRA=8",
-            "pan=stereo|c0=c0|c1=c0",
-        ]
-
-        try:
-            subprocess.run([
-                "ffmpeg", "-y", "-i", "voice_raw.wav",
-                "-af", ",".join(chain),
-                "-ar", "44100", "-ac", "2", "voice.mp3"
-            ], check=True)
-        except Exception as e:
-            print(f"Mastering fallback: {e}")
-            subprocess.run([
-                "ffmpeg", "-y", "-i", "voice_raw.wav",
-                "-af", "loudnorm=I=-14", "-ar", "44100", "-ac", "2", "voice.mp3"
-            ], check=True)
-    else:
-        raise RuntimeError("No usable voiceover was generated.")
-
+    voice_out_file = "voice.wav" if os.path.exists("voice.wav") else "voice.mp3"
     if len(sentence_start_times) != len(phrases):
-        vo_dur = get_duration("voice.mp3")
+        vo_dur = get_duration(voice_out_file)
         total_chars = max(sum(len(p) for p in phrases), 1)
         elapsed = 0.0
         sentence_start_times = []
-        for p in phrases:
+        sentence_end_times = []
+        for idx_p, p in enumerate(phrases):
+            seg_dur = (len(p) / total_chars) * max(1.0, vo_dur - 0.5)
             sentence_start_times.append(round(VO_START_DELAY + elapsed, 2))
-            elapsed += (len(p) / total_chars) * vo_dur
+            sentence_end_times.append(
+                round(VO_START_DELAY + elapsed + max(0.4, seg_dur - 0.30), 2)
+            )
+            elapsed += seg_dur
 
-    return sentence_start_times
+    return sentence_start_times, sentence_end_times, phrases
+
+
+# ============================================================================
+# 14. PER-LINE SCENE RESOLUTION (GOOGLE DRIVE + URL + DISTINCT PIXABAY FALLBACK)
+# ============================================================================
+
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 
 
 def detect_niche_keyword():
-    niche_lower = niche.lower().strip()
-    if niche_lower in NICHE_AUDIO_MAP:
-        return niche_lower
-    combined = f"{niche} {search_keyword} {fallback_keyword}".lower()
-    for key in NICHE_AUDIO_MAP:
+    combined = f"{niche} {search_keyword}".lower()
+    for key in ASMR_QUERY_MAP:
         if key in combined:
             return key
     return "rain"
 
 
 def is_real_camera_footage(hit):
-    """
-    MODIFICATION 1: Enforces 100% real camera footage by checking Pixabay hit type & tags
-    against BANNED_VISUAL_TAGS (rejects 3D, CGI, animation, AI, cartoon, and abstract clips).
-    """
     hit_type = str(hit.get("type", "")).lower()
     if "animation" in hit_type or "illustration" in hit_type:
         return False
@@ -1118,69 +2486,457 @@ def is_real_camera_footage(hit):
     return True
 
 
-def download_visual_background(target_duration):
+def parse_requested_scene_names(payload_obj=None, search_kw=None):
     """
-    MODIFICATION 1: Uses ONLY real camera footage (video_type=film + BANNED_VISUAL_TAGS filter).
-    Never uses Pollinations AI or synthetic image generation.
+    Extracts exact per-line scene filenames from Sheet/payload inputs.
+    Accepts `payload['scene_names']` (list or newline/comma string), `Scene_1..Scene_8`,
+    or newline-separated `.mp4` filenames passed via legacy `search_keyword`.
     """
-    if PIXABAY_API_KEY:
-        try:
-            real_footage_queries = [
-                urllib.parse.quote(search_keyword),
-                urllib.parse.quote(fallback_keyword),
-                "calm+nature+rain",
-                "rain+drops+window",
-                "ocean+waves+beach",
-                "forest+trees+wind",
-                "river+stream+water",
-                "sunset+clouds+sky"
-            ]
+    p_obj = payload if payload_obj is None else payload_obj
+    raw_scenes = p_obj.get("scene_names")
+    out = []
 
-            for orientation_param in ["&orientation=vertical", ""]:
-                for q in real_footage_queries:
-                    if not q:
-                        continue
-                    url = (
-                        f"https://pixabay.com/api/videos/?key={PIXABAY_API_KEY}"
-                        f"&q={q}&video_type=film{orientation_param}&per_page=25&safesearch=true"
+    if isinstance(raw_scenes, list):
+        for item in raw_scenes:
+            s = str(item or "").strip().strip('"').strip("'")
+            if s:
+                out.append(s)
+    elif isinstance(raw_scenes, str) and raw_scenes.strip():
+        for part in re.split(r"[\r\n,;|]+", raw_scenes):
+            s = part.strip().strip('"').strip("'")
+            if s:
+                out.append(s)
+
+    if not out:
+        for k in range(1, 21):
+            v = str(p_obj.get(f"scene_{k}") or "").strip()
+            if v:
+                out.append(v)
+
+    if not out:
+        kw = str(search_kw if search_kw is not None else search_keyword or "").strip()
+        lines = [ln.strip().strip('"').strip("'") for ln in re.split(r"[\r\n]+", kw) if ln.strip()]
+        if lines and any(ln.lower().endswith(VIDEO_EXTENSIONS) for ln in lines):
+            out = lines
+
+    return out
+
+
+def _is_valid_video_file(path):
+    """Verifies local file is a real readable video (>15 KB, valid video stream, >0.3s)."""
+    if not path or not os.path.isfile(path) or os.path.getsize(path) < 15_000:
+        return False
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type,width,height",
+                "-show_entries", "format=duration",
+                "-of", "json", path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if probe.returncode != 0:
+            return False
+        meta = json.loads(probe.stdout or "{}")
+        streams = meta.get("streams") or []
+        dur = float((meta.get("format") or {}).get("duration") or 0.0)
+        return bool(streams) and dur > 0.30
+    except Exception:
+        return False
+
+
+def _extract_drive_folder_id(raw_val):
+    s = (raw_val or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"/folders/([a-zA-Z0-9_-]+)", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", s)
+    return m2.group(1) if m2 else s
+
+
+def _get_gdrive_access_token(sa_raw):
+    if not sa_raw:
+        return None
+    try:
+        raw = sa_raw.strip()
+        if not raw.startswith("{"):
+            raw = base64.b64decode(raw).decode("utf-8")
+        info = json.loads(raw)
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+
+        creds = service_account.Credentials.from_service_account_info(
+            info,
+            scopes=["https://www.googleapis.com/auth/drive.readonly"],
+        )
+        creds.refresh(GoogleAuthRequest())
+        return creds.token
+    except Exception as e:
+        print(f"Google Drive Service Account auth skipped: {e}")
+        return None
+
+
+def _gdrive_search_file_id(filename, headers, folder_id=""):
+    """Searches Google Drive API v3 by exact filename (with folder preference + fallback)."""
+    esc = filename.replace("\\", "\\\\").replace("'", "\\'")
+    try:
+        q_exact = f"name = '{esc}' and trashed = false"
+        r = requests.get(
+            "https://www.googleapis.com/drive/v3/files",
+            headers=headers,
+            params={
+                "q": q_exact,
+                "fields": "files(id,name,parents,mimeType,size)",
+                "pageSize": 25,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+            timeout=20,
+        )
+        if r.status_code == 200:
+            files = r.json().get("files", [])
+            if files:
+                if folder_id:
+                    in_folder = [f for f in files if folder_id in (f.get("parents") or [])]
+                    if in_folder:
+                        return in_folder[0]["id"]
+                return files[0]["id"]
+
+        # Fallback: stem contains search + case-insensitive exact basename match
+        stem = os.path.splitext(os.path.basename(filename))[0]
+        if len(stem) >= 6:
+            head = stem[:40].replace("\\", "\\\\").replace("'", "\\'")
+            q_fuzzy = f"name contains '{head}' and trashed = false"
+            r2 = requests.get(
+                "https://www.googleapis.com/drive/v3/files",
+                headers=headers,
+                params={
+                    "q": q_fuzzy,
+                    "fields": "files(id,name,parents,mimeType)",
+                    "pageSize": 25,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                },
+                timeout=20,
+            )
+            if r2.status_code == 200:
+                target_low = os.path.basename(filename).lower()
+                for f in r2.json().get("files", []):
+                    if str(f.get("name") or "").strip().lower() == target_low:
+                        return f["id"]
+    except Exception as e:
+        print(f"Google Drive search warning ({filename}): {e}")
+    return None
+
+
+def _download_gdrive_api_file(file_id, dest_path, headers):
+    try:
+        url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}"
+        with requests.get(
+            url,
+            headers=headers,
+            params={"alt": "media", "supportsAllDrives": "true"},
+            stream=True,
+            timeout=90,
+        ) as r:
+            if r.status_code != 200:
+                print(f"Drive API download status {r.status_code} for {file_id}")
+                return False
+            with open(dest_path, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+        return _is_valid_video_file(dest_path)
+    except Exception as e:
+        print(f"Drive API download warning ({file_id}): {e}")
+        return False
+
+
+def _download_gdrive_public_file(file_id, dest_path):
+    """Downloads a shared Google Drive file by file_id without Service Account credentials."""
+    if not file_id:
+        return False
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
+    try:
+        candidates = [
+            f"https://drive.usercontent.google.com/download?id={urllib.parse.quote(file_id)}&export=download&confirm=t",
+            f"https://drive.google.com/uc?export=download&id={urllib.parse.quote(file_id)}&confirm=t",
+        ]
+        for url in candidates:
+            with sess.get(url, stream=True, timeout=60, allow_redirects=True) as r:
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                final_url = (r.url or "").lower()
+                if r.status_code in (401, 403) or "accounts.google.com" in final_url:
+                    print(
+                        f"Drive file '{file_id}' is PRIVATE (redirected to login / HTTP {r.status_code}). "
+                        "Share your Google Drive scenes folder as 'Anyone with the link -> Viewer', "
+                        "or set GDRIVE_SERVICE_ACCOUNT_JSON / GDRIVE_WEBAPP_URL in GitHub Secrets."
                     )
-                    r = requests.get(url, timeout=20)
-                    raw_hits = r.json().get("hits", []) if r.status_code == 200 else []
-                    real_hits = [h for h in raw_hits if is_real_camera_footage(h)]
+                    return False
+                if r.status_code == 200 and "text/html" not in ctype:
+                    with open(dest_path, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                f.write(chunk)
+                    if _is_valid_video_file(dest_path):
+                        return True
+                elif r.status_code == 200 and "text/html" in ctype:
+                    html = r.text
+                    if "accounts.google.com" in html.lower() or "servicelogin" in html.lower():
+                        print(
+                            f"Drive file '{file_id}' requires Google sign-in. Share the Drive folder as "
+                            "'Anyone with the link -> Viewer', or set GDRIVE_SERVICE_ACCOUNT_JSON / GDRIVE_WEBAPP_URL."
+                        )
+                        return False
+                    m_tok = re.search(r'name="confirm"\s+value="([^"]+)"', html)
+                    m_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', html)
+                    if m_tok or m_uuid:
+                        params = {"id": file_id, "export": "download"}
+                        if m_tok:
+                            params["confirm"] = m_tok.group(1)
+                        if m_uuid:
+                            params["uuid"] = m_uuid.group(1)
+                        with sess.get(
+                            "https://drive.usercontent.google.com/download",
+                            params=params,
+                            stream=True,
+                            timeout=60,
+                        ) as r2:
+                            if r2.status_code == 200 and "text/html" not in (r2.headers.get("Content-Type") or "").lower():
+                                with open(dest_path, "wb") as f:
+                                    for chunk in r2.iter_content(chunk_size=65536):
+                                        if chunk:
+                                            f.write(chunk)
+                                if _is_valid_video_file(dest_path):
+                                    return True
+    except Exception as e:
+        print(f"Drive public download warning ({file_id}): {e}")
+    return False
 
-                    if real_hits:
-                        random.shuffle(real_hits)
-                        for chosen in real_hits[:5]:
-                            vids = chosen.get("videos", {})
-                            v_url = (
-                                vids.get("large", {}).get("url")
-                                or vids.get("medium", {}).get("url")
-                                or vids.get("small", {}).get("url")
-                            )
-                            if v_url:
-                                vid_data = requests.get(v_url, timeout=60).content
-                                if len(vid_data) > 50_000:
-                                    with open("raw_video.mp4", "wb") as f:
-                                        f.write(vid_data)
-                                    print(f"Downloaded verified REAL camera footage from Pixabay (query='{q}', tags='{chosen.get('tags', '')}').")
-                                    return
-        except Exception as e:
-            print(f"Pixabay real footage search warning: {e}")
 
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", f"color=c=#0d1b2a:s=1080x1920:r=30:d={target_duration:.2f}",
-        "-vf", "noise=alls=8:allf=t+u",
-        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-        "raw_video.mp4"
-    ], check=True)
+def _download_scene_via_url(url, dest_path):
+    try:
+        with requests.get(url, stream=True, timeout=60, allow_redirects=True) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if r.status_code != 200:
+                print(f"URL scene download HTTP {r.status_code} ({url})")
+                return False
+            if "application/json" in ctype:
+                data = r.json()
+                b64 = data.get("b64") or data.get("data") or ""
+                if data.get("ok") and b64:
+                    with open(dest_path, "wb") as f:
+                        f.write(base64.b64decode(b64))
+                    return _is_valid_video_file(dest_path)
+                print(f"URL scene JSON error: {data.get('error') or 'missing b64 payload'}")
+                return False
+            if "text/html" not in ctype:
+                with open(dest_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+                return _is_valid_video_file(dest_path)
+            print(f"URL scene returned HTML instead of video ({r.url[:100]})")
+    except Exception as e:
+        print(f"URL scene download warning ({url}): {e}")
+    return False
 
+
+def download_distinct_pixabay_clips(count_needed, phrases=None):
+    """Fetches distinct real vertical Pixabay camera clips so multi-scene cuts stay unique."""
+    downloaded = []
+    if not PIXABAY_API_KEY:
+        return downloaded
+
+    used_ids = set()
+    queries = []
+    if phrases:
+        for p in phrases:
+            words = [w for w in re.findall(r"[a-zA-Z]{4,}", p.lower()) if w not in {"that", "with", "this", "your", "when", "what", "never", "still", "they", "from", "just", "only", "more", "than", "into", "were"}]
+            if words:
+                queries.append(" ".join(words[:3]))
+    raw_kw = str(search_keyword or "")
+    kw_lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw_kw) if ln.strip()]
+    if kw_lines and not any(ln.lower().endswith(VIDEO_EXTENSIONS) for ln in kw_lines):
+        queries.append(raw_kw.strip())
+    queries.extend([
+        niche,
+        "calm nature rain",
+        "ocean waves beach",
+        "forest trees wind",
+        "sunset clouds sky",
+        "city night lights",
+        "walking path solitary",
+    ])
+
+    seen_q = set()
+    clean_queries = []
+    for q in queries:
+        ql = (q or "").strip().lower()
+        if ql and ql not in seen_q:
+            seen_q.add(ql)
+            clean_queries.append(q.strip())
+
+    try:
+        for orientation_param in ["&orientation=vertical", ""]:
+            for q in clean_queries:
+                if len(downloaded) >= count_needed:
+                    return downloaded
+                url = (
+                    f"https://pixabay.com/api/videos/?key={PIXABAY_API_KEY}"
+                    f"&q={urllib.parse.quote(q)}&video_type=film{orientation_param}&per_page=25&safesearch=true"
+                )
+                r = requests.get(url, timeout=20)
+                raw_hits = r.json().get("hits", []) if r.status_code == 200 else []
+                real_hits = [h for h in raw_hits if is_real_camera_footage(h)]
+                random.shuffle(real_hits)
+                for hit in real_hits:
+                    hid = hit.get("id")
+                    if hid in used_ids:
+                        continue
+                    vids = hit.get("videos", {})
+                    vurl = (
+                        vids.get("large", {}).get("url")
+                        or vids.get("medium", {}).get("url")
+                        or vids.get("small", {}).get("url")
+                    )
+                    if not vurl:
+                        continue
+                    out_p = f"pixabay_clip_{len(downloaded)}.mp4"
+                    if _download_scene_via_url(vurl, out_p):
+                        used_ids.add(hid)
+                        downloaded.append(out_p)
+                        print(f"Downloaded Pixabay clip {len(downloaded)}/{count_needed} (query='{q}')")
+                        if len(downloaded) >= count_needed:
+                            return downloaded
+    except Exception as e:
+        print(f"Pixabay multi-clip warning: {e}")
+
+    return downloaded
+
+
+def prepare_scene_clips(phrases, total_duration):
+    """
+    Resolves one scene `.mp4` clip per spoken line in `phrases`.
+    Resolution priority per requested filename:
+      1. Google Drive API v3 (`GDRIVE_SERVICE_ACCOUNT_JSON`, private-folder safe)
+      2. Pre-resolved `payload['scene_drive_ids']` public download URL
+      3. Optional `GDRIVE_WEBAPP_URL` / `SCENE_BASE_URL`
+      4. Distinct real Pixabay fallback clips / fallback local mood canvas
+    """
+    n_lines = max(1, len(phrases))
+    req_names = parse_requested_scene_names(payload, search_keyword)
+    drive_id_map = payload.get("scene_drive_ids") or {}
+    if isinstance(drive_id_map, str):
+        try:
+            drive_id_map = json.loads(drive_id_map)
+        except Exception:
+            drive_id_map = {}
+    if not isinstance(drive_id_map, dict):
+        drive_id_map = {}
+
+    drive_token = _get_gdrive_access_token(GDRIVE_SERVICE_ACCOUNT_JSON)
+    drive_headers = {"Authorization": f"Bearer {drive_token}"} if drive_token else None
+    folder_id = _extract_drive_folder_id(GDRIVE_FOLDER_ID)
+
+    resolved_clips = [None] * n_lines
+    cached_by_name = {}
+
+    if req_names:
+        print(f"Resolving {len(req_names)} requested scene(s) for {n_lines} spoken line(s)...")
+        for idx in range(n_lines):
+            fname = req_names[idx % len(req_names)]
+            if fname in cached_by_name and _is_valid_video_file(cached_by_name[fname]):
+                resolved_clips[idx] = cached_by_name[fname]
+                continue
+
+            dest_p = f"scene_{idx}.mp4"
+            known_id = str(drive_id_map.get(fname) or "").strip()
+            ok = False
+
+            if drive_headers:
+                fid = known_id or _gdrive_search_file_id(fname, drive_headers, folder_id=folder_id)
+                if fid:
+                    ok = _download_gdrive_api_file(fid, dest_p, drive_headers)
+                    if ok:
+                        print(f"Line {idx + 1}: downloaded from Drive API -> '{fname}'")
+
+            if not ok and known_id:
+                ok = _download_gdrive_public_file(known_id, dest_p)
+                if ok:
+                    print(f"Line {idx + 1}: downloaded via Drive ID -> '{fname}'")
+
+            if not ok and GDRIVE_WEBAPP_URL:
+                bridge_u = (
+                    f"{GDRIVE_WEBAPP_URL}?name={urllib.parse.quote(fname)}"
+                    + (f"&id={urllib.parse.quote(known_id)}" if known_id else "")
+                )
+                ok = _download_scene_via_url(bridge_u, dest_p)
+                if ok:
+                    print(f"Line {idx + 1}: downloaded via Drive WebApp -> '{fname}'")
+
+            if not ok and SCENE_BASE_URL:
+                base_u = f"{SCENE_BASE_URL.rstrip('/')}/{urllib.parse.quote(fname)}"
+                ok = _download_scene_via_url(base_u, dest_p)
+                if ok:
+                    print(f"Line {idx + 1}: downloaded via SCENE_BASE_URL -> '{fname}'")
+
+            if ok:
+                resolved_clips[idx] = dest_p
+                cached_by_name[fname] = dest_p
+            else:
+                print(f"WARNING: Line {idx + 1} scene '{fname}' could not be fetched from Drive/URL.")
+
+    missing_indices = [idx for idx, clip in enumerate(resolved_clips) if clip is None]
+    if missing_indices:
+        pixabay_pool = download_distinct_pixabay_clips(len(missing_indices), phrases=phrases)
+        for slot, pix_clip in zip(missing_indices, pixabay_pool):
+            resolved_clips[slot] = pix_clip
+
+    # Reuse already fetched distinct clips if some slots still missing, else generate ambient canvas
+    valid_pool = [c for c in resolved_clips if c and _is_valid_video_file(c)]
+    if valid_pool:
+        for idx in range(n_lines):
+            if resolved_clips[idx] is None:
+                resolved_clips[idx] = valid_pool[idx % len(valid_pool)]
+        return resolved_clips
+
+    fallback_clip = "raw_video.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"color=c=#111b27:s=1080x1920:r=30:d={max(8.0, total_duration):.2f}",
+            "-vf", "noise=alls=8:allf=t+u",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            fallback_clip
+        ],
+        check=True
+    )
+    return [fallback_clip for _ in range(n_lines)]
+
+
+def download_visual_background(target_duration):
+    """Legacy single-clip helper retained for backward compatibility."""
+    clips = prepare_scene_clips([search_keyword or "calm nature rain"], target_duration)
+    return clips[0]
+
+
+# ============================================================================
+# 15. ASMR & PIANO AUDIO
+# ============================================================================
 
 def fetch_asmr_audio(matched_key, target_duration):
-    if FREESOUND_API_KEY:
+    if FREESOUND_API_KEY and ASMR_VOLUME > 0:
         try:
-            q_str = NICHE_AUDIO_MAP.get(matched_key, f"{search_keyword} ambient")
-            query = urllib.parse.quote(q_str)
+            query = urllib.parse.quote(
+                ASMR_QUERY_MAP.get(matched_key, f"{search_keyword} ambient")
+            )
             url = (
                 f"https://freesound.org/apiv2/search/text/"
                 f"?query={query}&filter=duration:[15 TO 180]&fields=id,name,previews"
@@ -1190,340 +2946,557 @@ def fetch_asmr_audio(matched_key, target_duration):
             if r.status_code == 200:
                 results = r.json().get("results", [])
                 if results:
-                    chosen = random.choice(results)
-                    mp3_url = chosen.get("previews", {}).get("preview-hq-mp3")
-                    if mp3_url:
-                        audio_data = requests.get(mp3_url, timeout=20).content
-                        if len(audio_data) > 5000:
-                            with open("asmr.mp3", "wb") as f:
-                                f.write(audio_data)
-                            return
+                    chosen_sound = random.choice(results)
+                    mp3_url = chosen_sound["previews"]["preview-hq-mp3"]
+                    audio_bytes = requests.get(mp3_url, timeout=20).content
+                    if len(audio_bytes) > 5000:
+                        with open("asmr.mp3", "wb") as f:
+                            f.write(audio_bytes)
+                        print("Downloaded Freesound ASMR.")
+                        return
         except Exception as e:
-            print(f"Freesound ASMR fallback triggered: {e}")
+            print(f"Freesound ASMR warning: {e}")
 
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", f"anoisesrc=d={target_duration:.2f}:c=pink:r=44100:a=0.10",
-        "-af", "bandpass=f=900:width_type=h:w=700,tremolo=f=0.4:d=0.35,extrastereo=m=2.0",
-        "asmr.mp3"
-    ], check=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"anoisesrc=d={target_duration:.2f}:c=pink:r=44100:a=0.035",
+            "-af", "bandpass=f=700:width_type=h:w=500,lowpass=f=1800,tremolo=f=0.3:d=0.25,extrastereo=m=1.6",
+            "asmr.mp3"
+        ],
+        check=True
+    )
 
 
 def fetch_relaxing_piano(target_duration):
-    """Automatically detects your uploaded custom piano.mp3 before falling back to Freesound."""
     for filename in ["piano.mp3", "bgm.mp3", "audio/piano.mp3", "audio/default.mp3"]:
         if os.path.exists(filename) and os.path.getsize(filename) > 10_000:
-            print(f"Using custom uploaded track: {filename}")
+            print(f"Using custom piano override: {filename}")
             return filename
 
     excluded = {
-        "asmr.mp3", "voice.mp3", "voice_raw.mp3", "voice_edge.mp3",
-        "seed_ref.mp3", "cloud_piano.mp3", "synth_piano.mp3", "pause_gap.mp3"
-    } | {os.path.basename(c) for c in REFERENCE_CANDIDATES}
-    if VOICE_REFERENCE_FILE:
-        excluded.add(os.path.basename(VOICE_REFERENCE_FILE))
+        "asmr.mp3", "voice.mp3", "voice_raw.mp3",
+        "cloud_piano.mp3", "synth_piano.mp3",
+        "ref.mp3", "ref.wav",
+    }
 
-    custom_candidates = []
-    for pattern in ["*.mp3", "music/*.mp3", "audio/*.mp3"]:
-        for f in glob.glob(pattern):
-            if os.path.basename(f) not in excluded and os.path.getsize(f) > 10_000:
-                custom_candidates.append(f)
-    if custom_candidates:
-        chosen_custom = random.choice(custom_candidates)
-        print(f"Using custom uploaded music track: {chosen_custom}")
+    music_exts = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
+    music_folder_tracks = []
+    for folder in ("music", "audio"):
+        if os.path.isdir(folder):
+            for fname in sorted(os.listdir(folder), key=str.lower):
+                low = fname.lower()
+                if (
+                    low.endswith(music_exts)
+                    and low not in excluded
+                    and "voice_ref" not in low
+                    and "classic_reader" not in low
+                ):
+                    p = os.path.join(folder, fname).replace("\\", "/")
+                    if os.path.getsize(p) > 15_000 and get_duration(p) >= 8.0:
+                        music_folder_tracks.append(p)
+
+    root_tracks = [
+        f for f in sorted(glob.glob("*.mp3"), key=str.lower)
+        if os.path.basename(f).lower() not in excluded
+        and "voice_ref" not in os.path.basename(f).lower()
+        and "classic_reader" not in os.path.basename(f).lower()
+        and os.path.getsize(f) > 15_000
+    ]
+    custom_tracks = music_folder_tracks or root_tracks
+    if custom_tracks:
+        track_mode = (MUSIC_TRACK or "rotate").strip().lower()
+        if track_mode == "random":
+            chosen_custom = random.choice(custom_tracks)
+            print(f"Music pool ({len(custom_tracks)} tracks, random): selected '{chosen_custom}'")
+            return chosen_custom
+        if track_mode != "rotate":
+            target_norm = MUSIC_TRACK.strip().replace("\\", "/").lower()
+            target_base = target_norm.rsplit("/", 1)[-1]
+            for tr in custom_tracks:
+                tr_norm = tr.replace("\\", "/").lower()
+                if os.path.basename(tr_norm) == target_base or tr_norm == target_norm:
+                    print(f"Music pool ({len(custom_tracks)} tracks): pinned '{tr}'")
+                    return tr
+        r_num = os.environ.get("GITHUB_RUN_NUMBER", "").strip()
+        if r_num.isdigit() and int(r_num) >= 1:
+            seq = int(r_num)
+        elif str(payload.get("row_id") or "").strip().isdigit():
+            seq = max(1, int(str(payload.get("row_id")).strip()))
+        else:
+            seq = 1
+        chosen_custom = custom_tracks[(seq - 1) % len(custom_tracks)]
+        print(f"Music pool ({len(custom_tracks)} tracks, seq={seq}): selected '{chosen_custom}'")
         return chosen_custom
 
     if FREESOUND_API_KEY:
         try:
-            query = urllib.parse.quote("soft relaxing piano calm ambient instrumental")
+            mood_queries = [
+                "melancholic emotional ambient piano pad",
+                "cinematic felt piano reverb calm",
+                "nostalgic ambient piano warm",
+                "sad emotional lofi piano instrumental",
+            ]
+            chosen_q = random.choice(mood_queries)
+            query = urllib.parse.quote(chosen_q)
             url = (
                 f"https://freesound.org/apiv2/search/text/"
-                f"?query={query}&filter=duration:[20 TO 240]&fields=id,name,previews"
+                f"?query={query}&filter=duration:[25 TO 240]&fields=id,name,previews"
                 f"&page_size=10&token={FREESOUND_API_KEY}"
             )
             r = requests.get(url, timeout=15)
             if r.status_code == 200:
                 results = r.json().get("results", [])
                 if results:
-                    chosen = random.choice(results)
-                    mp3_url = chosen.get("previews", {}).get("preview-hq-mp3")
-                    if mp3_url:
-                        audio_data = requests.get(mp3_url, timeout=20).content
-                        if len(audio_data) > 5000:
-                            with open("cloud_piano.mp3", "wb") as f:
-                                f.write(audio_data)
-                            return "cloud_piano.mp3"
+                    chosen_piano = random.choice(results)
+                    mp3_url = chosen_piano["previews"]["preview-hq-mp3"]
+                    audio_bytes = requests.get(mp3_url, timeout=20).content
+                    if len(audio_bytes) > 5000:
+                        with open("cloud_piano.mp3", "wb") as f:
+                            f.write(audio_bytes)
+                        return "cloud_piano.mp3"
         except Exception as e:
-            print(f"Freesound Piano fallback triggered: {e}")
+            print(f"Freesound piano warning: {e}")
 
-    subprocess.run([
-        "ffmpeg", "-y",
-        "-f", "lavfi", "-i", f"sine=frequency=261.63:duration={target_duration:.2f}",
-        "-f", "lavfi", "-i", f"sine=frequency=329.63:duration={target_duration:.2f}",
-        "-f", "lavfi", "-i", f"sine=frequency=392.00:duration={target_duration:.2f}",
-        "-f", "lavfi", "-i", f"sine=frequency=493.88:duration={target_duration:.2f}",
-        "-filter_complex", (
-            "[0:a]tremolo=f=0.25:d=0.6[a0];"
-            "[1:a]tremolo=f=0.33:d=0.6[a1];"
-            "[2:a]tremolo=f=0.20:d=0.6[a2];"
-            "[3:a]tremolo=f=0.15:d=0.7[a3];"
-            "[a0][a1][a2][a3]amix=inputs=4:duration=first,"
-            "lowpass=f=650,aecho=0.8:0.88:120|240:0.4|0.3,volume=0.18"
-        ),
-        "synth_piano.mp3"
-    ], check=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", f"sine=frequency=110.00:duration={target_duration:.2f}",
+            "-f", "lavfi", "-i", f"sine=frequency=220.00:duration={target_duration:.2f}",
+            "-f", "lavfi", "-i", f"sine=frequency=261.63:duration={target_duration:.2f}",
+            "-f", "lavfi", "-i", f"sine=frequency=329.63:duration={target_duration:.2f}",
+            "-f", "lavfi", "-i", f"sine=frequency=493.88:duration={target_duration:.2f}",
+            "-filter_complex",
+            "[0:a]tremolo=f=0.14:d=0.45[a0];"
+            "[1:a]tremolo=f=0.22:d=0.55[a1];"
+            "[2:a]tremolo=f=0.28:d=0.55[a2];"
+            "[3:a]tremolo=f=0.18:d=0.60[a3];"
+            "[4:a]tremolo=f=0.12:d=0.70[a4];"
+            "[a0][a1][a2][a3][a4]amix=inputs=5:duration=first,"
+            "lowpass=f=950,aecho=0.82:0.88:90|170|290:0.35|0.25|0.18,volume=0.20",
+            "synth_piano.mp3"
+        ],
+        check=True
+    )
     return "synth_piano.mp3"
 
 
-def render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times):
-    raw_vid_duration = get_duration("raw_video.mp4")
-    if raw_vid_duration < total_duration and raw_vid_duration > 0.5:
-        pts_multiplier = (total_duration + 0.5) / raw_vid_duration
-        print(f"Video is {raw_vid_duration:.2f}s (< {total_duration:.2f}s). Stretching speed (setpts={pts_multiplier:.4f}*PTS).")
-    else:
-        pts_multiplier = 1.0
+# ============================================================================
+# 16. FINAL VIDEO RENDERING (PER-LINE SCENES + WHISPRS GRADE + WARM AUDIO)
+# ============================================================================
 
-    piano_dur = get_duration(piano_file)
-    max_offset = max(0.0, piano_dur - total_duration - 2.0)
-    piano_start = random.uniform(0.0, max_offset) if max_offset > 4.0 else 0.0
-
-    line_items, total_height = prepare_poetic_lines(title, overlay_text, caption, sentence_start_times)
-
-    # MODIFICATION 2: Separate 1.50s Audio Fade-Out from 0.35s Visual Micro-Dissolve (+1.15s extra reading time)
-    audio_fade_start = max(total_duration - AUDIO_FADE_DURATION, total_duration - 2.0)
-    video_fade_start = max(total_duration - VIDEO_FADE_DURATION, 1.0)
-    text_fade_start = max(video_fade_start - 0.30, 4.0)
-    text_fade_end = text_fade_start + 0.35
-
-    base_y = int((1920 - total_height) / 2 - 70)
-    bar_y = max(base_y - 6, 120)
-    bar_h = total_height + 56
-
-    drawtext_filters = []
-    for item in line_items:
-        start_t = item["start_t"]
-        if item.get("instant_header", False):
-            line_alpha = (
-                f"if(lt(t,{text_fade_start:.2f}),1,"
-                f"if(lt(t,{text_fade_end:.2f}),({text_fade_end:.2f}-t)/0.35,0))"
-            )
-        else:
-            fade_in_end = start_t + 0.70
-            line_alpha = (
-                f"if(lt(t,{start_t:.2f}),0,"
-                f"if(lt(t,{fade_in_end:.2f}),(t-{start_t:.2f})/0.70,"
-                f"if(lt(t,{text_fade_start:.2f}),1,"
-                f"if(lt(t,{text_fade_end:.2f}),({text_fade_end:.2f}-t)/0.35,0))))"
-            )
-        y_pos = base_y + item["rel_y"]
-        drawtext_filters.append(
-            f"drawtext=fontfile={item['fontfile']}:"
-            f"textfile={item['fname']}:"
-            f"fontcolor={item['fontcolor']}:"
-            f"fontsize={item['fontsize']}:"
-            f"x=76:"
-            f"y={y_pos}:"
-            f"shadowcolor=black@0.85:shadowx=2:shadowy=3:"
-            f"enable='gte(t,{start_t:.2f})':"
-            f"alpha='{line_alpha}'"
+def build_animated_scene_filter(
+    input_idx,
+    seg_dur,
+    scene_idx=0,
+    pts_mult=1.0,
+    motion_enabled=True,
+    motion_zoom=0.016,
+    is_image=False,
+):
+    """
+    Builds per-scene slow-motion (`setpts` + blended `framerate=fps=30`) and ultra-slow
+    bidirectional camera breathing/float (`zoompan d=1`) so backgrounds never distract.
+    """
+    pts_prefix = "" if is_image else f"setpts={pts_mult:.4f}*(PTS-STARTPTS),"
+    fps_stage = "framerate=fps=30" if (not is_image and pts_mult > 1.05) else "fps=30"
+    if not motion_enabled or motion_zoom <= 0.005:
+        return (
+            f"[{input_idx}:v]{pts_prefix}{fps_stage},"
+            f"scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,setsar=1,format=yuv420p,"
+            f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS[sv{input_idx}]"
         )
 
-    drawtext_filters_str = ",".join(drawtext_filters)
-    vo_start = VO_START_DELAY
-    vo_end = VO_START_DELAY + vo_duration
+    dz = max(0.008, min(0.045, float(motion_zoom)))
+    n_frames = max(15, int(round(seg_dur * 30.0)))
+    breathe = f"(0.5*(1-cos(2*PI*on/{n_frames})))"
+    sway = f"sin(2*PI*on/{n_frames})"
+    mode = scene_idx % 4
+
+    if mode == 0:  # slow breathe in then gently back out
+        z_expr = f"1.012+{dz:.3f}*{breathe}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 1:  # slow subtle sway right then back left + micro breath
+        z_expr = f"1.016+{dz*0.5:.3f}*{breathe}"
+        x_expr = f"(iw-iw/zoom)*(0.5+0.14*{sway})"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 2:  # slow breathe out then gently back in
+        z_expr = f"{1.012 + dz:.3f}-{dz:.3f}*{breathe}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:  # slow subtle float up then back down + micro breath
+        z_expr = f"1.016+{dz*0.5:.3f}*{breathe}"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = f"(ih-ih/zoom)*(0.5-0.14*{sway})"
+
+    return (
+        f"[{input_idx}:v]{pts_prefix}{fps_stage},"
+        f"scale=1620:2880:force_original_aspect_ratio=increase,"
+        f"crop=1620:2880,setsar=1,"
+        f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS,"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:fps=30:s=1080x1920,"
+        f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS,format=yuv420p[sv{input_idx}]"
+    )
+
+
+def render_ffmpeg(
+    piano_file,
+    vo_duration,
+    total_duration,
+    sentence_start_times,
+    scene_clips=None,
+    scene_windows=None,
+    stanza_splits=None,
+):
+    active_style = (CAPTION_STYLE or "whisprs").strip().lower()
+    windows = scene_windows or compute_scene_windows(
+        sentence_start_times, None, total_duration
+    )
+    clips = list(scene_clips) if scene_clips else ["raw_video.mp4"]
+    if len(clips) < len(windows):
+        clips = [clips[i % len(clips)] for i in range(len(windows))]
+    elif len(clips) > len(windows):
+        clips = clips[: len(windows)]
+
+    line_items, total_height = prepare_poetic_lines(
+        overlay_text,
+        sentence_start_times=sentence_start_times,
+        scene_windows=windows,
+        total_duration=total_duration,
+        caption_style=active_style,
+        stanza_splits=stanza_splits,
+    )
+
+    audio_fade_start = max(total_duration - AUDIO_FADE_DURATION, total_duration - 2.0)
+    video_fade_start = max(total_duration - VIDEO_FADE_DURATION, 1.0)
+    text_fade_start = max(video_fade_start - 0.25, 1.0)
+    text_fade_end = text_fade_start + 0.30
+
+    # Per-scene segment filters synced cleanly to each line window (+ subtle background motion)
+    n_clips = len(clips)
+    seg_filters = []
+    seg_labels = []
+    motion_on = BG_ANIMATION and active_style != "legacy_stacked"
+    img_exts = (".png", ".jpg", ".jpeg", ".webp")
+    for i, (clip_path, (w_start, w_end)) in enumerate(zip(clips, windows)):
+        seg_dur = max(0.45, round(w_end - w_start, 3))
+        is_img = clip_path.lower().endswith(img_exts)
+        clip_dur = seg_dur if is_img else get_duration(clip_path)
+        if not is_img and clip_dur > 0.4:
+            pts_mult = max(BG_SLOW_FACTOR, min(2.40, seg_dur / clip_dur)) if clip_dur < seg_dur else BG_SLOW_FACTOR
+        else:
+            pts_mult = 1.0
+        print(
+            f"Scene {i + 1}/{n_clips}: '{clip_path}' ({clip_dur:.2f}s -> {seg_dur:.2f}s "
+            f"[{w_start:.2f}s..{w_end:.2f}s], pts={pts_mult:.2f}x, motion={'on' if motion_on else 'off'})"
+        )
+        seg_filters.append(
+            build_animated_scene_filter(
+                i,
+                seg_dur,
+                scene_idx=i,
+                pts_mult=pts_mult,
+                motion_enabled=motion_on,
+                motion_zoom=BG_MOTION_ZOOM,
+                is_image=is_img,
+            )
+        )
+        seg_labels.append(f"[sv{i}]")
+
+    if n_clips > 1:
+        concat_stage = f"{''.join(seg_labels)}concat=n={n_clips}:v=1:a=0,setpts=PTS-STARTPTS"
+    else:
+        concat_stage = f"{seg_labels[0]}setpts=PTS-STARTPTS"
+
     adelay_ms = int(VO_START_DELAY * 1000)
 
-    # UPGRADE 3: Smooth 0.45s Pre-Voice Ducking Ramp & 1.20s Post-Voice Swell Ramp
-    duck_ramp = 0.45
-    swell_ramp = 1.20
-    duck_start = max(0.0, round(vo_start - duck_ramp, 2))
-    swell_end = round(vo_end + swell_ramp, 2)
+    piano_duration = get_duration(piano_file)
+    lead_skip = min(detect_music_active_start(piano_file), max(0.0, piano_duration - 5.0))
+    if (MUSIC_TRACK or "rotate").strip().lower() == "random" and piano_duration > total_duration + lead_skip + 4:
+        piano_start = random.uniform(lead_skip, piano_duration - total_duration - 2.0)
+    else:
+        piano_start = lead_skip
+    print(f"Music bed: '{piano_file}' | start={piano_start:.2f}s (lead_skip={lead_skip:.2f}s) | gain={MUSIC_GAIN_DB:+.1f} dB")
 
-    piano_vol_expr = (
-        f"if(lt(t,{duck_start:.2f}),0.35,"
-        f"if(lt(t,{vo_start:.2f}),0.35-0.19*((t-{duck_start:.2f})/{duck_ramp:.2f}),"
-        f"if(lt(t,{vo_end:.2f}),0.16,"
-        f"if(lt(t,{swell_end:.2f}),0.16+0.19*((t-{vo_end:.2f})/{swell_ramp:.2f}),0.35))))"
+    phon_info = resolve_phonetics_info(title, payload)
+    drawtext_chain = prepare_title_header(
+        title,
+        phon_info["display"],
+        total_duration,
+        caption_style=active_style,
     )
-    asmr_vol_expr = (
-        f"if(lt(t,{duck_start:.2f}),0.42,"
-        f"if(lt(t,{vo_start:.2f}),0.42-0.22*((t-{duck_start:.2f})/{duck_ramp:.2f}),"
-        f"if(lt(t,{vo_end:.2f}),0.20,"
-        f"if(lt(t,{swell_end:.2f}),0.20+0.22*((t-{vo_end:.2f})/{swell_ramp:.2f}),0.42))))"
-    )
+    for item in line_items:
+        font_clean = _ffmpeg_fontfile(item["fontfile"])
+        start_t = float(item["start_t"])
+        if item.get("align") == "left":
+            if item.get("instant_hook", False):
+                line_alpha = (
+                    f"if(lt(t,{text_fade_start:.2f}),1,"
+                    f"if(lt(t,{text_fade_end:.2f}),({text_fade_end:.2f}-t)/0.30,0))"
+                )
+            else:
+                fade_in_end = start_t + 0.70
+                line_alpha = (
+                    f"if(lt(t,{start_t:.2f}),0,"
+                    f"if(lt(t,{fade_in_end:.2f}),(t-{start_t:.2f})/0.70,"
+                    f"if(lt(t,{text_fade_start:.2f}),1,"
+                    f"if(lt(t,{text_fade_end:.2f}),({text_fade_end:.2f}-t)/0.30,0))))"
+                )
+            y_offset = f"(h-{total_height})/2-70+{item['rel_y']}"
+            drawtext_chain.append(
+                f"drawtext=fontfile={font_clean}:"
+                f"textfile={item['fname']}:expansion=none:"
+                f"text_shaping=1:"
+                f"fontcolor=#f5f5f3:"
+                f"fontsize={item.get('fontsize', 45)}:"
+                f"x=76:"
+                f"y={y_offset}:"
+                f"shadowcolor=black@0.85:shadowx=2:shadowy=3:"
+                f"enable='gte(t,{start_t:.2f})':"
+                f"alpha='{line_alpha}'"
+            )
+        else:
+            end_t = float(item["end_t"])
+            if item.get("is_final_stanza", False):
+                end_t = min(end_t, text_fade_end)
+            dur_d = max(0.35, end_t - start_t)
+            fi = min(0.04, dur_d * 0.12)
+            fo = min(0.03, dur_d * 0.12)
+            fade_in_end = start_t + fi
+            fade_out_start = max(fade_in_end + 0.02, end_t - fo)
+            if item.get("instant_hook", False):
+                line_alpha = (
+                    f"if(lt(t,{fade_out_start:.3f}),1,"
+                    f"if(lt(t,{end_t:.3f}),({end_t:.3f}-t)/{fo:.3f},0))"
+                )
+            else:
+                line_alpha = (
+                    f"if(lt(t,{start_t:.3f}),0,"
+                    f"if(lt(t,{fade_in_end:.3f}),(t-{start_t:.3f})/{fi:.3f},"
+                    f"if(lt(t,{fade_out_start:.3f}),1,"
+                    f"if(lt(t,{end_t:.3f}),({end_t:.3f}-t)/{fo:.3f},0))))"
+                )
+            y_offset = f"h*0.59-{item['block_h']}/2+{item['rel_y']}"
+            drawtext_chain.append(
+                f"drawtext=fontfile={font_clean}:"
+                f"textfile={item['fname']}:expansion=none:"
+                f"text_shaping=1:"
+                f"fontcolor=#FAF8F2:"
+                f"fontsize={item.get('fontsize', 52)}:"
+                f"borderw=2.4:bordercolor=black@0.85:"
+                f"shadowcolor=black@0.92:shadowx=0:shadowy=3:"
+                f"x=(w-text_w)/2:"
+                f"y={y_offset}:"
+                f"enable='between(t,{start_t:.3f},{end_t:.3f})':"
+                f"alpha='{line_alpha}'"
+            )
 
-    v_filter = (
-        f"[0:v]setpts={pts_multiplier:.4f}*PTS,"
-        f"scale=1080:1920:force_original_aspect_ratio=increase,"
-        f"crop=1080:1920,setsar=1,fps=30,"
-        f"eq=brightness=-0.05:contrast=1.08:saturation=0.82,"
-        f"colorbalance=rs=-0.02:bs=0.03:rh=0.03:gh=0.01:bh=-0.02,"
-        f"noise=alls=4:allf=t+u,"
-        f"vignette=PI/4,"
-        f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.46:t=fill,"
-        f"drawbox=x=50:y={bar_y}:w=3:h={bar_h}:color=#FFD700@0.65:t=fill:enable='between(t,0.00,{text_fade_end:.2f})',"
-        f"{drawtext_filters_str},"
-        f"fade=t=out:st={video_fade_start:.2f}:d={VIDEO_FADE_DURATION}[v]"
-    )
+    if WATERMARK_TEXT:
+        with open("watermark_line.txt", "w", encoding="utf-8", newline="\n") as wf:
+            wf.write(WATERMARK_TEXT.strip())
+        wm_font = _ffmpeg_fontfile(get_watermark_font())
+        drawtext_chain.append(
+            f"drawtext=fontfile={wm_font}:"
+            f"textfile=watermark_line.txt:expansion=none:"
+            f"text_shaping=1:"
+            f"fontcolor=#FFFFFF@0.82:"
+            f"fontsize=40:"
+            f"borderw=1:bordercolor=black@0.55:"
+            f"shadowcolor=black@0.78:shadowx=1:shadowy=2:"
+            f"x=(w-text_w)/2:"
+            f"y=h*0.81:"
+            f"alpha='if(lt(t,{video_fade_start:.2f}),1,"
+            f"if(lt(t,{total_duration:.2f}),({total_duration:.2f}-t)/{VIDEO_FADE_DURATION:.2f},0))'"
+        )
 
+    drawtext_filters_str = ",".join(drawtext_chain)
+
+    scrim_path = None
+    if active_style == "legacy_stacked":
+        grade_chain = (
+            f"eq=brightness=-0.05:contrast=1.08:saturation=0.82,"
+            f"colorbalance=rs=-0.02:bs=0.03:rh=0.03:gh=0.01:bh=-0.02,"
+            f"format=yuv420p,"
+            f"noise=c0s=4:c0f=t+u,"
+            f"vignette=PI/4,"
+            f"drawbox=x=0:y=0:w=iw:h=ih:color=black@0.52:t=fill"
+        )
+        video_chain = (
+            f"{';'.join(seg_filters)};"
+            f"{concat_stage},"
+            f"{grade_chain},"
+            f"{drawtext_filters_str},"
+            f"fade=t=out:st={video_fade_start:.2f}:d={VIDEO_FADE_DURATION}[v]"
+        )
+    else:
+        scrim_path = write_center_scrim_png("center_scrim.png")
+        scrim_idx = n_clips + 3
+        grade_chain = (
+            f"eq=brightness='-0.025+0.007*sin(2*PI*t/4.0)':contrast=1.06:saturation=0.82:eval=frame,"
+            f"colorbalance=rs=-0.015:gs=-0.005:bs=0.022:rm=0.020:gm=0.006:bm=-0.022:rh=0.042:gh=0.020:bh=-0.038,"
+            f"format=yuv420p,"
+            f"noise=c0s=5:c0f=t+u,"
+            f"vignette=PI/4.2"
+        )
+        video_chain = (
+            f"{';'.join(seg_filters)};"
+            f"{concat_stage},"
+            f"{grade_chain}[graded];"
+            f"[{scrim_idx}:v]scale=1080:1920:flags=bilinear,format=rgba[scrim];"
+            f"[graded][scrim]overlay=0:0:eof_action=repeat,"
+            f"{drawtext_filters_str},"
+            f"fade=t=out:st={video_fade_start:.2f}:d={VIDEO_FADE_DURATION}[v]"
+        )
+
+    v_filter = video_chain
+
+    piano_idx = n_clips
+    asmr_idx = n_clips + 1
+    voice_idx = n_clips + 2
+    voice_file = "voice.wav" if os.path.exists("voice.wav") else "voice.mp3"
+    mix_sr = 48000 if USE_LAVASR else 44100
+
+    # Studio Audio Mix: Voice (-16 LUFS @ 48 kHz) + 0.4s Pre-roll + -21 dB music bed with gentle ~3.5-4 dB ducking
+    duck_chain = (
+        f"[piano_eq][voice_sc]sidechaincompress=threshold=0.055:ratio=1.5:attack=35:release=220[piano_ducked];"
+        if MUSIC_DUCKING
+        else f"[piano_eq]anull[piano_ducked];"
+    )
     a_filter = (
-        f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-        f"highpass=f=100,equalizer=f=2400:width_type=o:w=1.8:g=-5.0,"
-        f"lowpass=f=3200,volume='{piano_vol_expr}':eval=frame[piano];"
-        f"[2:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+        f"[{voice_idx}:a]aresample={mix_sr},aformat=sample_rates={mix_sr}:channel_layouts=stereo,"
+        f"adelay={adelay_ms}|{adelay_ms},apad=whole_dur={total_duration:.2f},"
+        f"asplit=2[voice_main][voice_sc];"
+        f"[{piano_idx}:a]aresample={mix_sr},aformat=sample_rates={mix_sr}:channel_layouts=stereo,"
+        f"volume={MUSIC_GAIN_DB:.1f}dB,"
+        f"afade=t=in:st=0:d=0.4,"
+        f"afade=t=out:st={audio_fade_start:.2f}:d={AUDIO_FADE_DURATION}[piano_eq];"
+        f"{duck_chain}"
+        f"[{asmr_idx}:a]aformat=sample_rates={mix_sr}:channel_layouts=stereo,"
         f"apulsator=mode=sine:hz=0.08:amount=0.25,"
-        f"volume='{asmr_vol_expr}':eval=frame[asmr];"
-        f"[3:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-        f"adelay={adelay_ms}|{adelay_ms},apad=whole_dur={total_duration:.2f}[voice];"
-        f"[piano][asmr][voice]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
-        f"alimiter=limit=0.95,"
-        f"afade=t=in:st=0:d=0.6,"
-        f"afade=t=out:st={audio_fade_start:.2f}:d={AUDIO_FADE_DURATION}[a]"
+        f"volume={ASMR_VOLUME:.3f}[asmr_soft];"
+        f"[piano_ducked][asmr_soft][voice_main]amix=inputs=3:duration=first:dropout_transition=0:normalize=0,"
+        f"alimiter=limit=0.95[a]"
     )
 
-    filter_complex = f"{v_filter};{a_filter}"
-    subprocess.run([
-        "ffmpeg", "-y",
-        "-i", "raw_video.mp4",
+    with open("filter_graph.txt", "w", encoding="utf-8") as fg:
+        fg.write(f"{v_filter};\n{a_filter}\n")
+
+    cmd = ["ffmpeg", "-y"]
+    for clip_path in clips:
+        if clip_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            cmd.extend(["-loop", "1", "-i", clip_path])
+        else:
+            cmd.extend(["-stream_loop", "-1", "-i", clip_path])
+    cmd.extend([
         "-ss", f"{piano_start:.2f}", "-stream_loop", "-1", "-i", piano_file,
         "-stream_loop", "-1", "-i", "asmr.mp3",
-        "-i", "voice.mp3",
-        "-filter_complex", filter_complex,
+        "-i", voice_file,
+    ])
+    if scrim_path:
+        cmd.extend(["-i", scrim_path])
+    cmd.extend([
+        "-filter_complex_script", "filter_graph.txt",
         "-map", "[v]", "-map", "[a]",
         "-t", f"{total_duration:.2f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
         "final_output.mp4"
-    ], check=True)
+    ])
+
+    print(f"\nRendering final Reel ({active_style} style, {n_clips} scene(s))...")
+    subprocess.run(cmd, check=True)
+    print("Video rendering completed.")
 
 
-def verify_url_accessible(url):
-    """Confirms the MP4 link is publicly downloadable over HTTPS before sending to Make.com."""
-    if not url or not url.startswith("https://"):
-        return False
+# ============================================================================
+# 17. UPLOADERS (CLOUDINARY + GITHUB RELEASE + LITTERBOX + CATBOX)
+# ============================================================================
+
+def upload_to_cloudinary():
+    if not raw_cloud_url:
+        return None
     try:
-        r = requests.get(url, stream=True, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-        ok = r.status_code in (200, 206)
-        r.close()
-        return ok
-    except Exception as e:
-        print(f"URL verification failed for {url}: {e}")
-        return False
-
-
-def upload_to_github_release(filepath):
-    """Uses GITHUB_TOKEN to host final_output.mp4 directly on GitHub Releases CDN."""
-    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
-    gh_repo = os.environ.get("GITHUB_REPOSITORY", "maaaaaaaahiuddin-code/cloud-video-engine").strip()
-    if not gh_token:
-        return ""
-
-    headers = {
-        "Authorization": f"Bearer {gh_token}",
-        "Accept": "application/vnd.github+json"
-    }
-    tag_name = "rendered-videos"
-    api_base = f"https://api.github.com/repos/{gh_repo}"
-
-    r = requests.get(f"{api_base}/releases/tags/{tag_name}", headers=headers, timeout=20)
-    if r.status_code == 200:
-        release_data = r.json()
-    else:
-        r_create = requests.post(
-            f"{api_base}/releases",
-            headers=headers,
-            json={
-                "tag_name": tag_name,
-                "name": "Automated Cloud Videos",
-                "body": "Hosted MP4 assets for Make.com social publishing.",
-                "draft": False,
-                "prerelease": False
-            },
-            timeout=20
+        upload_result = cloudinary.uploader.upload(
+            "final_output.mp4",
+            resource_type="video",
+            folder="auto_relaxing_videos"
         )
-        if r_create.status_code not in (200, 201):
-            print(f"GitHub Release creation warning: {r_create.status_code} {r_create.text}")
-            return ""
-        release_data = r_create.json()
+        video_url = upload_result["secure_url"]
+        print(f"Cloudinary upload successful: {video_url}")
+        return video_url
+    except Exception as e:
+        print(f"Cloudinary upload skipped: {e}")
+        return None
 
-    release_id = release_data.get("id")
-    asset_name = f"video_row_{row_id}_{random.randint(1000, 9999)}.mp4"
 
-    upload_url = f"https://uploads.github.com/repos/{gh_repo}/releases/{release_id}/assets?name={asset_name}"
-    upload_headers = {
-        "Authorization": f"Bearer {gh_token}",
-        "Content-Type": "video/mp4",
-        "Accept": "application/vnd.github+json"
-    }
-    with open(filepath, "rb") as f:
-        r_up = requests.post(upload_url, headers=upload_headers, data=f, timeout=120)
+def upload_to_github_release():
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        return None
+    try:
+        headers = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json"
+        }
+        tag_name = "rendered-videos"
+        rel_url = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/tags/{tag_name}"
+        r = requests.get(rel_url, headers=headers, timeout=20)
+        if r.status_code == 200:
+            release_id = r.json()["id"]
+        else:
+            create_r = requests.post(
+                f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases",
+                headers=headers,
+                json={
+                    "tag_name": tag_name,
+                    "name": "Rendered Videos",
+                    "body": "Automated Multi-Language Reels MP4 renders",
+                    "draft": False,
+                    "prerelease": False
+                },
+                timeout=20
+            )
+            create_r.raise_for_status()
+            release_id = create_r.json()["id"]
 
-    if r_up.status_code in (200, 201):
-        dl_url = r_up.json().get("browser_download_url", "")
-        if verify_url_accessible(dl_url):
-            print(f"Uploaded to GitHub Releases CDN successfully: {dl_url}")
-            return dl_url
-    else:
-        print(f"GitHub Release asset upload warning: {r_up.status_code} {r_up.text}")
-    return ""
+        safe_slug = re.sub(r'[^a-zA-Z0-9_-]+', '_', title.lower()).strip('_') or "calm"
+        asset_name = f"calm_row{row_id}_{safe_slug}_{int(time.time())}.mp4"
+        upload_url = (
+            f"https://uploads.github.com/repos/{GITHUB_REPOSITORY}/releases/"
+            f"{release_id}/assets?name={urllib.parse.quote(asset_name)}"
+        )
+        with open("final_output.mp4", "rb") as f:
+            up_r = requests.post(
+                upload_url,
+                headers={
+                    "Authorization": f"Bearer {GITHUB_TOKEN}",
+                    "Content-Type": "video/mp4"
+                },
+                data=f.read(),
+                timeout=120
+            )
+            up_r.raise_for_status()
+            dl_url = up_r.json().get("browser_download_url", "").strip()
+            if dl_url:
+                print(f"GitHub Release upload successful: {dl_url}")
+                return dl_url
+    except Exception as e:
+        print(f"GitHub Release upload skipped: {e}")
+    return None
 
 
 def upload_video_with_fallback():
-    if os.environ.get("CLOUDINARY_URL", "").startswith("cloudinary://"):
-        try:
-            res = cloudinary.uploader.upload(
-                "final_output.mp4",
-                resource_type="video",
-                folder="auto_relaxing_videos",
-                timeout=120
-            )
-            video_url = res.get("secure_url", "")
-            if verify_url_accessible(video_url):
-                print(f"Uploaded to Cloudinary successfully: {video_url}")
-                return video_url
-        except Exception as e:
-            print(f"Cloudinary upload skipped ({e}). Trying GitHub Release CDN...")
+    if UPLOAD_PROVIDER == "github":
+        order = [upload_to_github_release, upload_to_cloudinary]
+    else:
+        order = [upload_to_cloudinary, upload_to_github_release]
 
-    try:
-        gh_url = upload_to_github_release("final_output.mp4")
-        if gh_url:
-            return gh_url
-    except Exception as e_gh:
-        print(f"GitHub Release upload skipped: {e_gh}")
-
-    try:
-        with open("final_output.mp4", "rb") as f:
-            r = requests.post(
-                "https://tmpfiles.org/api/v1/upload",
-                files={"file": ("final_output.mp4", f, "video/mp4")},
-                timeout=60
-            )
-        if r.status_code == 200:
-            raw_url = r.json().get("data", {}).get("url", "")
-            if raw_url:
-                direct_url = raw_url.replace("http://", "https://", 1).replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-                if verify_url_accessible(direct_url):
-                    print(f"Uploaded to tmpfiles.org (HTTPS) successfully: {direct_url}")
-                    return direct_url
-    except Exception as e_tmp:
-        print(f"tmpfiles backup failed: {e_tmp}")
-
-    try:
-        with open("final_output.mp4", "rb") as f:
-            r = requests.post(
-                "https://0x0.st",
-                files={"file": ("final_output.mp4", f, "video/mp4")},
-                headers={"User-Agent": "CloudVideoRenderer/1.0"},
-                timeout=60
-            )
-        if r.status_code == 200 and r.text.strip().startswith("https://"):
-            url = r.text.strip()
-            if verify_url_accessible(url):
-                print(f"Uploaded to 0x0.st successfully: {url}")
-                return url
-    except Exception as e_0x0:
-        print(f"0x0.st backup failed: {e_0x0}")
+    for fn in order:
+        url = fn()
+        if url:
+            return url
 
     try:
         with open("final_output.mp4", "rb") as f:
@@ -1533,60 +3506,111 @@ def upload_video_with_fallback():
                 files={"fileToUpload": ("final_output.mp4", f, "video/mp4")},
                 timeout=60
             )
-        if r.status_code == 200 and r.text.strip().startswith("https://"):
-            url = r.text.strip()
-            print(f"Uploaded to Litterbox successfully: {url}")
-            return url
-    except Exception as e_lit:
-        print(f"Litterbox backup failed: {e_lit}")
+            if r.status_code == 200 and r.text.strip().startswith("http"):
+                print("Uploaded to Litterbox.")
+                return r.text.strip()
+    except Exception as e:
+        print(f"Litterbox upload failed: {e}")
 
-    return ""
+    with open("final_output.mp4", "rb") as f:
+        r = requests.post(
+            "https://catbox.moe/user/api.php",
+            data={"reqtype": "fileupload"},
+            files={"fileToUpload": ("final_output.mp4", f, "video/mp4")},
+            timeout=60
+        )
+        if r.status_code != 200 or not r.text.strip().startswith("http"):
+            raise RuntimeError(f"Backup upload failed: {r.text[:300]}")
+        print("Uploaded to Catbox.")
+        return r.text.strip()
 
+
+# ============================================================================
+# 18. MAIN AUTOMATION
+# ============================================================================
 
 def main():
-    ensure_assets()
+    phon_info = resolve_phonetics_info(title, payload)
+    print("=" * 65)
+    print("MULTI-LANGUAGE REELS — AUTOMATED VIDEO GENERATOR")
+    print("=" * 65)
+    print(
+        f"Title: {title} | Phonetic: ({phon_info['display']}) | "
+        f"TTS Phonetics: {TTS_PHONETICS} | Niche: {niche} | Style: {CAPTION_STYLE}"
+    )
+    print(
+        f"Primary TTS: {TTS_PRIMARY} (model={GEMINI_TTS_MODEL}, voice={GEMINI_TTS_VOICE}, speed={GEMINI_TTS_SPEED}x) | "
+        f"Fallback: Kokoro-82M + LavaSR ({USE_LAVASR}) | Blend: {KOKORO_BLEND} | Speed: {KOKORO_SPEED}x | "
+        f"Pitch: {VOICE_PITCH_SEMITONES:+.1f}st | Tempo: {VOICE_TEMPO:.2f}x | "
+        f"Pedalboard: {USE_PEDALBOARD} ({PEDALBOARD_PRESET})"
+    )
 
-    # Step 1: Generate Chatterbox Standard Voiceover FIRST & capture exact stanza timestamps
-    sentence_start_times = generate_chatterbox_voiceover(title, overlay_text, caption)
-    vo_duration = get_duration("voice.mp3")
+    print("\nSTEP 1: Generating voiceover...")
+    sentence_start_times, sentence_end_times, spoken_phrases = generate_voiceover(
+        overlay_text
+    )
+    voice_out = "voice.wav" if os.path.exists("voice.wav") else "voice.mp3"
+    vo_duration = get_duration(voice_out)
 
-    # Step 2: Calculate Dynamic Total Video Duration = 0.6s fast-hook intro + full voiceover + 4.0s extra tail
-    total_duration = max(12.0, round(VO_START_DELAY + vo_duration + EXTRA_TAIL_SECONDS, 2))
-    print(f"Voiceover length: {vo_duration:.2f}s -> Dynamic Total Video Duration set to: {total_duration:.2f}s (0.6s intro + 4.0s tail)")
+    total_duration = max(
+        12.0,
+        round(VO_START_DELAY + vo_duration + EXTRA_TAIL_SECONDS, 2)
+    )
+    scene_windows = compute_scene_windows(
+        sentence_start_times, sentence_end_times, total_duration
+    )
+    print(
+        f"Voiceover length: {vo_duration:.2f}s | Total video duration: {total_duration:.2f}s | "
+        f"Scene segments: {len(scene_windows)}"
+    )
 
-    # Step 3: Download verified real camera footage & audio tracks matched to total_duration
-    matched_niche = detect_niche_keyword()
-    download_visual_background(total_duration)
-    fetch_asmr_audio(matched_niche, total_duration)
+    print("\nSTEP 2: Resolving per-line background scenes...")
+    matched_key = detect_niche_keyword()
+    scene_clips = prepare_scene_clips(spoken_phrases, total_duration)
+
+    print("\nSTEP 3: Preparing ASMR audio...")
+    fetch_asmr_audio(matched_key, total_duration)
+
+    print("\nSTEP 4: Preparing background piano...")
     piano_file = fetch_relaxing_piano(total_duration)
 
-    # Step 4: Render final video with 0.35s loop micro-dissolve & 3D binaural ASMR drift
-    render_ffmpeg(piano_file, vo_duration, total_duration, sentence_start_times)
+    print("\nSTEP 5: Rendering final video...")
+    render_ffmpeg(
+        piano_file,
+        vo_duration,
+        total_duration,
+        sentence_start_times,
+        scene_clips=scene_clips,
+        scene_windows=scene_windows,
+        stanza_splits=LAST_STANZA_SPLIT_OFFSETS,
+    )
+
+    print("\nSTEP 6: Uploading final video...")
     video_url = upload_video_with_fallback()
-    print(f"Final Hosted Video URL: {video_url}")
+    if not video_url:
+        raise RuntimeError("Video upload did not return a valid URL.")
+    print(f"Final video URL: {video_url}")
 
-    if not video_url or not video_url.startswith("http"):
-        raise RuntimeError("Video upload failed across all hosts; no valid video_url to send to Make.com!")
-
-    webhook_payload = {
-        "row_id": row_id,
-        "title": title,
-        "video_url": video_url,
-        "caption": caption
-    }
-
-    target_webhooks = [PRIMARY_MAKE_WEBHOOK]
-    if MAKE_WEBHOOK_URL.startswith("http") and MAKE_WEBHOOK_URL != PRIMARY_MAKE_WEBHOOK:
-        target_webhooks.append(MAKE_WEBHOOK_URL)
-
-    for wh_url in target_webhooks:
+    if MAKE_WEBHOOK_URL and MAKE_WEBHOOK_URL.startswith("http"):
         resp = requests.post(
-            wh_url,
-            json=webhook_payload,
-            headers={"Content-Type": "application/json"},
+            MAKE_WEBHOOK_URL,
+            json={
+                "row_id": row_id,
+                "title": title,
+                "phonetic": format_bracket_phonetic(phon_info["display"]),
+                "video_url": video_url,
+                "caption": caption
+            },
             timeout=30
         )
-        print(f"Sent webhook to {wh_url} -> Status: {resp.status_code} | Response: {resp.text}")
+        resp.raise_for_status()
+        print(f"Make.com webhook completed. HTTP status: {resp.status_code}")
+    else:
+        print("MAKE_WEBHOOK_URL is missing. Webhook skipped.")
+
+    print("\n" + "=" * 65)
+    print("MULTI-LANGUAGE REELS VIDEO AUTOMATION COMPLETED SUCCESSFULLY")
+    print("=" * 65)
 
 
 if __name__ == "__main__":
