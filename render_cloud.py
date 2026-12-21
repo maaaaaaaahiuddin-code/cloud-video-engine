@@ -2969,11 +2969,6 @@ def fetch_asmr_audio(matched_key, target_duration):
 
 
 def fetch_relaxing_piano(target_duration):
-    for filename in ["piano.mp3", "bgm.mp3", "audio/piano.mp3", "audio/default.mp3"]:
-        if os.path.exists(filename) and os.path.getsize(filename) > 10_000:
-            print(f"Using custom piano override: {filename}")
-            return filename
-
     excluded = {
         "asmr.mp3", "voice.mp3", "voice_raw.mp3",
         "cloud_piano.mp3", "synth_piano.mp3",
@@ -2996,6 +2991,11 @@ def fetch_relaxing_piano(target_duration):
                     if os.path.getsize(p) > 15_000 and get_duration(p) >= 8.0:
                         music_folder_tracks.append(p)
 
+    override_tracks = [
+        fn for fn in ["piano.mp3", "bgm.mp3", "audio/piano.mp3", "audio/default.mp3"]
+        if os.path.exists(fn) and os.path.getsize(fn) > 10_000
+    ]
+
     root_tracks = [
         f for f in sorted(glob.glob("*.mp3"), key=str.lower)
         if os.path.basename(f).lower() not in excluded
@@ -3003,21 +3003,28 @@ def fetch_relaxing_piano(target_duration):
         and "classic_reader" not in os.path.basename(f).lower()
         and os.path.getsize(f) > 15_000
     ]
+
+    track_mode = (MUSIC_TRACK or "rotate").strip().lower()
+    if track_mode not in ("rotate", "random"):
+        target_norm = MUSIC_TRACK.strip().replace("\\", "/").lower()
+        target_base = target_norm.rsplit("/", 1)[-1]
+        for tr in music_folder_tracks + override_tracks + root_tracks:
+            tr_norm = tr.replace("\\", "/").lower()
+            if os.path.basename(tr_norm) == target_base or tr_norm == target_norm:
+                print(f"Music pool: pinned '{tr}'")
+                return tr
+
+    # Curated music/ or audio/ folder pool takes priority over legacy root piano.mp3
+    if not music_folder_tracks and override_tracks:
+        print(f"Using custom piano override: {override_tracks[0]}")
+        return override_tracks[0]
+
     custom_tracks = music_folder_tracks or root_tracks
     if custom_tracks:
-        track_mode = (MUSIC_TRACK or "rotate").strip().lower()
         if track_mode == "random":
             chosen_custom = random.choice(custom_tracks)
             print(f"Music pool ({len(custom_tracks)} tracks, random): selected '{chosen_custom}'")
             return chosen_custom
-        if track_mode != "rotate":
-            target_norm = MUSIC_TRACK.strip().replace("\\", "/").lower()
-            target_base = target_norm.rsplit("/", 1)[-1]
-            for tr in custom_tracks:
-                tr_norm = tr.replace("\\", "/").lower()
-                if os.path.basename(tr_norm) == target_base or tr_norm == target_norm:
-                    print(f"Music pool ({len(custom_tracks)} tracks): pinned '{tr}'")
-                    return tr
         r_num = os.environ.get("GITHUB_RUN_NUMBER", "").strip()
         if r_num.isdigit() and int(r_num) >= 1:
             seq = int(r_num)
