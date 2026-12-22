@@ -196,7 +196,15 @@ GEMINI_TTS_STYLE = (
     str(
         _tts_payload.get("style")
         if "style" in _tts_payload
-        else (payload.get("gemini_tts_style") if "gemini_tts_style" in payload else os.environ.get("GEMINI_TTS_STYLE", "calm, warm midnight whisper"))
+        else (
+            payload.get("gemini_tts_style")
+            if "gemini_tts_style" in payload
+            else (
+                payload.get("gemini_style")
+                if "gemini_style" in payload
+                else os.environ.get("GEMINI_TTS_STYLE", "poetic murmur")
+            )
+        )
     )
     .strip()
 )
@@ -2976,8 +2984,9 @@ def fetch_relaxing_piano(target_duration):
     }
 
     music_exts = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
-    music_folder_tracks = []
+    folder_pools = {}
     for folder in ("music", "audio"):
+        tracks = []
         if os.path.isdir(folder):
             for fname in sorted(os.listdir(folder), key=str.lower):
                 low = fname.lower()
@@ -2989,7 +2998,10 @@ def fetch_relaxing_piano(target_duration):
                 ):
                     p = os.path.join(folder, fname).replace("\\", "/")
                     if os.path.getsize(p) > 15_000 and get_duration(p) >= 8.0:
-                        music_folder_tracks.append(p)
+                        tracks.append(p)
+        folder_pools[folder] = tracks
+
+    music_folder_tracks = folder_pools["music"] or folder_pools["audio"]
 
     override_tracks = [
         fn for fn in ["piano.mp3", "bgm.mp3", "audio/piano.mp3", "audio/default.mp3"]
